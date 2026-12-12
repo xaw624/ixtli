@@ -832,7 +832,7 @@ impl App {
             Phase::Off => (
                 GRAY,
                 "Apagado",
-                "Revisa la conexión del teléfono en la tarjeta de abajo.".into(),
+                "Revisa la tarjeta Teléfono para conectar tu celular.".into(),
             ),
             Phase::Starting => (
                 AMBER,
