@@ -1,0 +1,121 @@
+diff --git a/src/baseclasses/dllentry.cpp b/src/baseclasses/dllentry.cpp
+index 134414e..ad61d6e 100644
+--- a/src/baseclasses/dllentry.cpp
++++ b/src/baseclasses/dllentry.cpp
+@@ -259,7 +259,9 @@ DllCanUnloadNow()
+ // --- standard WIN32 entrypoints --------------------------------------
+ 
+ 
++#ifdef _MSC_VER
+ extern "C" void __cdecl __security_init_cookie(void);
++#endif
+ extern "C" BOOL WINAPI _DllEntryPoint(HINSTANCE, ULONG, __inout_opt LPVOID);
+ #pragma comment(linker, "/merge:.CRT=.rdata")
+ 
+@@ -273,10 +275,12 @@ DllEntryPoint(
+     __inout_opt LPVOID pv
+     )
+ {
++#ifdef _MSC_VER
+     if ( ulReason == DLL_PROCESS_ATTACH ) {
+         // Must happen before any other code is executed.  Thankfully - it's re-entrant
+         __security_init_cookie();
+     }
++#endif
+     return _DllEntryPoint(hInstance, ulReason, pv);
+ }
+ 
+diff --git a/src/baseclasses/refclock.h b/src/baseclasses/refclock.h
+index df822e0..3894590 100644
+--- a/src/baseclasses/refclock.h
++++ b/src/baseclasses/refclock.h
+@@ -177,7 +177,7 @@ private:
+ protected:
+     CAMSchedule * m_pSchedule;
+ 
+-    void Restart (IN REFERENCE_TIME rtMinTime = 0I64) ;
++    void Restart (IN REFERENCE_TIME rtMinTime = 0) ;
+ };
+ 
+ #endif
+diff --git a/src/softcam/softcam.cpp b/src/softcam/softcam.cpp
+index 8cea836..236dfbb 100644
+--- a/src/softcam/softcam.cpp
++++ b/src/softcam/softcam.cpp
+@@ -7,16 +7,16 @@
+ #include <softcamcore/SenderAPI.h>
+ 
+ 
+-// {AEF3B972-5FA5-4647-9571-358EB472BC9E}
++// {2B8D235F-5F66-4C23-9B41-BFA8CA0E8552}
+ DEFINE_GUID(CLSID_DShowSoftcam,
+-0xaef3b972, 0x5fa5, 0x4647, 0x95, 0x71, 0x35, 0x8e, 0xb4, 0x72, 0xbc, 0x9e);
++0x2b8d235f, 0x5f66, 0x4c23, 0x9b, 0x41, 0xbf, 0xa8, 0xca, 0x0e, 0x85, 0x52);
+ 
+ 
+ namespace {
+ 
+ // Setup data
+ 
+-const wchar_t FILTER_NAME[] = L"DirectShow Softcam";
++const wchar_t FILTER_NAME[] = L"Ixtli";
+ const GUID &FILTER_CLASSID = CLSID_DShowSoftcam;
+ 
+ const AMOVIESETUP_MEDIATYPE s_pin_types[] =
+diff --git a/src/softcamcore/FrameBuffer.cpp b/src/softcamcore/FrameBuffer.cpp
+index 43371b4..e50c323 100644
+--- a/src/softcamcore/FrameBuffer.cpp
++++ b/src/softcamcore/FrameBuffer.cpp
+@@ -7,8 +7,8 @@
+ namespace softcam {
+ 
+ 
+-const char NamedMutexName[] = "DirectShow Softcam/NamedMutex";
+-const char SharedMemoryName[] = "DirectShow Softcam/SharedMemory";
++const char NamedMutexName[] = "Ixtli/Camera/NamedMutex/v1";
++const char SharedMemoryName[] = "Ixtli/Camera/SharedMemory/v1";
+ 
+ 
+ struct FrameBuffer::Header
+diff --git a/src/baseclasses/BaseClasses.vcxproj b/src/baseclasses/BaseClasses.vcxproj
+--- a/src/baseclasses/BaseClasses.vcxproj
++++ b/src/baseclasses/BaseClasses.vcxproj
+@@ -124,6 +124,7 @@
+     <Midl>
+       <TargetEnvironment>X64</TargetEnvironment>
+     </Midl>
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <AdditionalIncludeDirectories>.;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>WIN32;NDEBUG;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+diff --git a/src/softcamcore/softcamcore.vcxproj b/src/softcamcore/softcamcore.vcxproj
+--- a/src/softcamcore/softcamcore.vcxproj
++++ b/src/softcamcore/softcamcore.vcxproj
+@@ -119,6 +119,7 @@
+     </Link>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <WarningLevel>Level4</WarningLevel>
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+diff --git a/src/softcam/softcam.vcxproj b/src/softcam/softcam.vcxproj
+--- a/src/softcam/softcam.vcxproj
++++ b/src/softcam/softcam.vcxproj
+@@ -155,6 +155,7 @@
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <WarningLevel>Level4</WarningLevel>
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+@@ -169,7 +170,7 @@
+       <EnableCOMDATFolding>true</EnableCOMDATFolding>
+       <OptimizeReferences>true</OptimizeReferences>
+       <GenerateDebugInformation>true</GenerateDebugInformation>
+       <ModuleDefinitionFile>softcam.def</ModuleDefinitionFile>
+-      <AdditionalDependencies>winmm.lib;msvcrt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
++      <AdditionalDependencies>winmm.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+     </Link>
+     <PostBuildEvent>

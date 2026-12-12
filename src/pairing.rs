@@ -4,6 +4,7 @@
 //! completa la vinculación con `adb pair`.
 
 use std::time::{Duration, Instant};
+use iced::widget::image;
 
 use crate::config::Remembered;
 use crate::sys::{self, DeviceState, Link, MdnsKind};
@@ -13,6 +14,8 @@ const WAIT_FOR_SCAN: Duration = Duration::from_secs(180);
 /// Cuánto se espera a que el teléfono ya vinculado aparezca en la red antes
 /// de pedir su dirección.
 const WAIT_FOR_CONNECT: Duration = Duration::from_secs(8);
+#[cfg(target_os = "linux")]
+pub const DISCOVERY_TIMEOUT: &str = "No vi el teléfono. Revisa que esté en la misma red WiFi que esta computadora y genera otro código.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Progress {
@@ -24,9 +27,11 @@ pub enum Progress {
     /// anuncios): hay que escribir su dirección. Lleva el último error.
     NeedAddress(Option<String>),
     Done(Remembered),
+    DiscoveryTimeout,
     Failed(String),
 }
 
+#[derive(Clone)]
 pub struct Pairing {
     name: String,
     password: String,
@@ -117,10 +122,7 @@ impl Pairing {
                     }
                     Err(problem) => Progress::Failed(problem),
                 },
-                None if self.started.elapsed() > WAIT_FOR_SCAN => Progress::Failed(
-                    "No vi el teléfono. Revisa que esté en la misma red WiFi que esta computadora y genera otro código."
-                        .into(),
-                ),
+                None if self.started.elapsed() > WAIT_FOR_SCAN => Progress::DiscoveryTimeout,
                 None => Progress::Waiting,
             };
         };
@@ -237,6 +239,26 @@ pub fn qr_modules(text: &str) -> Option<(usize, Vec<bool>)> {
         .map(|color| color == qrcode::Color::Dark)
         .collect();
     Some((width, dark))
+}
+
+/// Dibuja el código QR en negro sobre blanco, con su margen.
+pub fn render_qr(text: &str) -> Option<image::Handle> {
+    let (width, dark) = qr_modules(text)?;
+    const SCALE: usize = 8;
+    const QUIET: usize = 4;
+    let side = (width + QUIET * 2) * SCALE;
+    let mut rgba = vec![255u8; side * side * 4];
+    for y in 0..side {
+        for x in 0..side {
+            let (mx, my) = (x / SCALE, y / SCALE);
+            let inside = (QUIET..QUIET + width).contains(&mx) && (QUIET..QUIET + width).contains(&my);
+            if inside && dark[(my - QUIET) * width + (mx - QUIET)] {
+                let at = (y * side + x) * 4;
+                rgba[at..at + 3].fill(0);
+            }
+        }
+    }
+    Some(image::Handle::from_rgba(side as u32, side as u32, rgba))
 }
 
 #[cfg(test)]

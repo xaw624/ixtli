@@ -12,6 +12,65 @@ permissions:
   contents: read
 
 jobs:
+  windows:
+    name: Compilar y empaquetar Windows x64
+    runs-on: windows-latest
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
+      IXTLI_PAYPAL_URL: ${{ vars.IXTLI_PAYPAL_URL }}
+      IXTLI_KOFI_URL: ${{ vars.IXTLI_KOFI_URL }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: microsoft/setup-msbuild@v2
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Pruebas
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+      - name: Compilar la aplicación, cámara y aviso de Android
+        shell: pwsh
+        run: |
+          cargo build --locked --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./compilar-camara-windows.ps1
+          $sdk = $env:ANDROID_HOME
+          $android = Join-Path $sdk 'platforms/android-35/android.jar'
+          $d8 = Join-Path $sdk 'build-tools/35.0.0/lib/d8.jar'
+          if (!(Test-Path $android) -or !(Test-Path $d8)) {
+            & (Join-Path $sdk 'cmdline-tools/latest/bin/sdkmanager.bat') 'platforms;android-35' 'build-tools;35.0.0'
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          ./compilar-aviso-android.ps1 -AndroidJar $android -R8Jar $d8
+      - name: Generar el instalador y el ZIP
+        shell: pwsh
+        run: |
+          $compiler = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6/ISCC.exe'
+          if (!(Test-Path $compiler)) {
+            $setup = Join-Path $env:RUNNER_TEMP 'innosetup-6.7.4.exe'
+            Invoke-WebRequest -Uri 'https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe' -OutFile $setup -TimeoutSec 60
+            if ((Get-FileHash -LiteralPath $setup -Algorithm SHA256).Hash -ne 'A549929319F9120716677C685535CA4671E4B937B5FDC87E2585F32D8EB30E8C') {
+              throw 'El instalador de Inno Setup no coincide con la versión fijada.'
+            }
+            $dir = Join-Path $env:RUNNER_TEMP 'inno'
+            $arguments = @('/PORTABLE=1','/CURRENTUSER','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',('/DIR="{0}"' -f $dir))
+            $process = Start-Process -FilePath $setup -ArgumentList $arguments -WindowStyle Hidden -Wait -PassThru
+            if ($process.ExitCode -ne 0) { throw "Inno Setup devolvió $($process.ExitCode)." }
+            $compiler = Join-Path $dir 'ISCC.exe'
+          }
+          ./compilar-instalador-windows.ps1 -Executable target/x86_64-pc-windows-msvc/release/ixtli.exe -Compiler $compiler
+          ./empaquetar-windows.ps1 -Executable target/x86_64-pc-windows-msvc/release/ixtli.exe
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and !(Test-Path "target/installer/ixtli-$($env:GITHUB_REF_NAME.Substring(1))-windows-x64-setup.exe")) {
+            throw 'La etiqueta de la publicación no coincide con la versión del instalador.'
+          }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ixtli-windows
+          path: |
+            target/ixtli-windows.zip
+            target/installer/ixtli-*-windows-x64-setup.exe
+          if-no-files-found: error
+
   paquete:
     name: Compilar y empaquetar
     runs-on: ubuntu-latest
@@ -63,7 +122,7 @@ jobs:
   publicar:
     name: Publicar en Releases
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: instalar
+    needs: [instalar, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -71,9 +130,14 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: ixtli-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: ixtli-windows
       - uses: softprops/action-gh-release@v2
         with:
           files: |
             *.deb
             *.tar.gz
+            ixtli-windows.zip
+            installer/ixtli-*-windows-x64-setup.exe
           generate_release_notes: true

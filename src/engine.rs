@@ -432,7 +432,7 @@ fn work(inbox: Receiver<Order>, shared: Arc<Mutex<Snapshot>>) {
                             pairing = None;
                             look_for_phone(&shared, has_adb, remembered.as_ref());
                         }
-                        Progress::Failed(_) => pairing = None,
+                        Progress::Failed(_) | Progress::DiscoveryTimeout => pairing = None,
                         Progress::Waiting | Progress::Connecting | Progress::NeedAddress(_) => {}
                     }
                     update(&shared, |state| {

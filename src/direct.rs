@@ -19,6 +19,7 @@
 
 use std::io::{BufRead, BufReader, Read};
 use std::net::{Shutdown, TcpStream};
+#[cfg(target_os = "linux")]
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -28,9 +29,10 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::config::{Capture, Options};
-use crate::relay;
-use crate::session::{self, Log, Session};
-use crate::sys::{self, Link, VirtualCam};
+#[cfg(target_os = "linux")]
+use crate::{relay, session::Session, sys::VirtualCam};
+use crate::stream_log::{self, Log};
+use crate::sys::{self, Link};
 
 /// Dónde queda el servidor en el teléfono. No es el mismo archivo que usa el
 /// programa scrcpy, para no estorbarse si los dos arrancan a la vez.
@@ -46,12 +48,25 @@ pub struct Server {
 /// Busca el servidor de scrcpy en la computadora. `None` si no está o si no
 /// se pudo leer la versión de scrcpy.
 pub fn server() -> Option<Server> {
+    #[cfg(windows)]
+    let (installed, version) = {
+        let exe = crate::plat::tool_path("scrcpy.exe")?;
+        let version = sys::run_for(&exe, &["--version"], Duration::from_secs(5)).ok()?;
+        let version = version.lines().next()?.strip_prefix("scrcpy ")?
+            .split_whitespace().next()?.trim_start_matches('v').to_owned();
+        (vec![exe.with_file_name("scrcpy-server")], version)
+    };
+    #[cfg(target_os = "linux")]
+    let (installed, version) = (
+        ["/usr/share/scrcpy/scrcpy-server", "/usr/local/share/scrcpy/scrcpy-server"]
+            .map(PathBuf::from),
+        sys::scrcpy_version_text()?,
+    );
     let candidates = std::env::var_os("SCRCPY_SERVER_PATH")
         .map(PathBuf::from)
         .into_iter()
-        .chain(["/usr/share/scrcpy/scrcpy-server", "/usr/local/share/scrcpy/scrcpy-server"].map(PathBuf::from));
+        .chain(installed);
     let path = candidates.into_iter().find(|path| path.is_file())?;
-    let version = sys::scrcpy_version_text()?;
     Some(Server { path, version })
 }
 
@@ -115,43 +130,92 @@ fn bit_rate(text: &str) -> Option<u32> {
 struct State {
     /// Ya llegó el primer cuadro decodificado.
     live: AtomicBool,
+    #[cfg(windows)]
+    new_frame: AtomicBool,
     /// El video dejó de llegar (se cerró la conexión o ffmpeg).
     ended: AtomicBool,
 }
 
 /// La transmisión de video: el servidor en el teléfono, el túnel y ffmpeg.
 /// Se puede cerrar y volver a abrir sin tocar el micrófono (pausa automática).
-struct Stream {
+pub(crate) struct Stream {
     server: Child,
     decoder: Child,
     socket: TcpStream,
     port: u16,
+    serial: String,
     log: Arc<Mutex<Log>>,
     state: Arc<State>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+pub(crate) enum Output {
+    #[cfg(target_os = "linux")]
+    Relay,
+    #[cfg(windows)]
+    Camera(Arc<Mutex<crate::plat::windows_camera::Camera>>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StreamProblem {
+    Scrcpy,
+    Transport,
+    Authorization,
+    Decoder,
+    AndroidVersion,
+    CameraBlocked,
+    CameraBusy,
+    CaptureFormat,
+    Unknown,
+}
+
+pub(crate) struct StreamError {
+    pub(crate) problem: StreamProblem,
+    pub(crate) detail: String,
+}
+
+impl StreamError {
+    fn new(problem: StreamProblem, detail: impl Into<String>) -> Self {
+        Self { problem, detail: detail.into() }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl From<StreamError> for String {
+    fn from(error: StreamError) -> Self {
+        error.detail
+    }
 }
 
 impl Stream {
     /// Con `push`, primero copia el servidor al teléfono. Al reanudar una
     /// pausa ya está ahí (`cleanup=false` hace que no se borre al cerrar).
-    fn open(serial: &str, link: Link, options: &Options, capture: &Capture, push: bool) -> Result<Stream, String> {
-        let server = server().ok_or("No encontré el servidor de scrcpy (scrcpy-server) en esta computadora.")?;
+    pub(crate) fn open(
+        serial: &str, link: Link, options: &Options, capture: &Capture, push: bool, output: Output,
+    ) -> Result<Stream, StreamError> {
+        let server = server().ok_or_else(|| StreamError::new(StreamProblem::Scrcpy,
+            "No encontré el servidor de scrcpy (scrcpy-server) en esta computadora."))?;
         if push {
             sys::run_for(
                 "adb",
                 &["-s", serial, "push", &server.path.to_string_lossy(), REMOTE],
                 Duration::from_secs(20),
             )
-            .map_err(|_| "No se pudo copiar el servidor de scrcpy al teléfono.".to_string())?;
+            .map_err(|failure| adb_stream_error(
+                "No se pudo copiar el servidor de scrcpy al teléfono", &failure.message))?;
         }
         let scid = new_scid();
         let socket_name = format!("localabstract:scrcpy_{scid:08x}");
         let port = sys::run_for("adb", &["-s", serial, "forward", "tcp:0", &socket_name], Duration::from_secs(5))
-            .ok()
-            .and_then(|reply| reply.trim().parse::<u16>().ok())
-            .ok_or("No se pudo abrir el túnel hacia el teléfono (adb forward).")?;
+            .map_err(|failure| adb_stream_error(
+                "No se pudo abrir el túnel hacia el teléfono", &failure.message))?
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| StreamError::new(StreamProblem::Transport,
+                "ADB no devolvió un puerto válido para el túnel hacia el teléfono."))?;
 
         let log = Arc::new(Mutex::new(Log::default()));
-        let mut command = Command::new("adb");
+        let mut command = crate::plat::command("adb".as_ref());
         command
             .args(["-s", serial, "shell"])
             .arg(format!("CLASSPATH={REMOTE}"))
@@ -165,34 +229,36 @@ impl Stream {
             Ok(child) => child,
             Err(e) => {
                 remove_forward(serial, port);
-                return Err(format!("No se pudo arrancar el servidor en el teléfono: {e}"));
+                return Err(StreamError::new(StreamProblem::Transport,
+                    format!("No se pudo arrancar el servidor en el teléfono: {e}")));
             }
         };
         if let Some(stdout) = child.stdout.take() {
-            session::pump(stdout, log.clone());
+            stream_log::pump(stdout, log.clone());
         }
         if let Some(stderr) = child.stderr.take() {
-            session::pump(stderr, log.clone());
+            stream_log::pump(stderr, log.clone());
         }
 
         let socket = match connect(port, &mut child) {
             Ok(socket) => socket,
             Err(()) => {
-                session::stop_child(&mut child);
+                stop_child(&mut child);
                 remove_forward(serial, port);
                 thread::sleep(Duration::from_millis(150));
                 return Err(failure(&log.lock().unwrap(), link, options.saver)
-                    .unwrap_or_else(|| "El servidor de scrcpy no respondió en el teléfono.".to_string()));
+                    .unwrap_or_else(|| StreamError::new(StreamProblem::Unknown,
+                        "El servidor de scrcpy no respondió en el teléfono.")));
             }
         };
 
-        let mut decoder = match spawn_decoder(&log) {
+        let mut decoder = match spawn_decoder(&log, &output, options) {
             Ok(decoder) => decoder,
             Err(problem) => {
                 let _ = socket.shutdown(Shutdown::Both);
-                session::stop_child(&mut child);
+                stop_child(&mut child);
                 remove_forward(serial, port);
-                return Err(problem);
+                return Err(StreamError::new(StreamProblem::Decoder, problem));
             }
         };
         let state = Arc::new(State::default());
@@ -205,24 +271,46 @@ impl Stream {
             });
         }
         // De ffmpeg al puente.
-        if let Some(output) = decoder.stdout.take() {
+        let reader = decoder.stdout.take().map(|stdout| {
             // Un cuadro mide de 1.4 a 3 MB: con el pipe de 64 KB de siempre
             // hacen falta decenas de lecturas por cuadro.
             // SAFETY: el descriptor es válido mientras exista `output`.
+            #[cfg(target_os = "linux")]
             unsafe {
-                libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&output), libc::F_SETPIPE_SZ, 1 << 20);
+                libc::fcntl(std::os::fd::AsRawFd::as_raw_fd(&stdout), libc::F_SETPIPE_SZ, 1 << 20);
             }
             let state = state.clone();
+            let log = log.clone();
             thread::spawn(move || {
-                let _ = read_frames(output, &state, relay::deliver);
+                let result = match output {
+                    #[cfg(target_os = "linux")]
+                    Output::Relay => read_frames(stdout, &state, relay::deliver),
+                    #[cfg(windows)]
+                    Output::Camera(camera) => camera.lock().unwrap().feed(stdout, || {
+                        state.new_frame.store(true, Ordering::Relaxed);
+                    }),
+                };
+                if let Err(error) = result {
+                    log.lock().unwrap().push(format!("ERROR: no se pudo leer el video: {error}"));
+                }
                 state.ended.store(true, Ordering::Relaxed);
-            });
-        }
-        Ok(Stream { server: child, decoder, socket, port, log, state })
+            })
+        });
+        Ok(Stream { server: child, decoder, socket, port, serial: serial.to_owned(), log, state, reader })
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_live(&self) -> bool {
+        self.state.live.load(Ordering::Relaxed)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn received_frame(&self) -> bool {
+        self.state.new_frame.swap(false, Ordering::Relaxed)
     }
 
     /// Si el video se cortó, el motivo.
-    fn finished(&mut self, link: Link, saver: bool) -> Option<String> {
+    pub(crate) fn finished(&mut self, link: Link, saver: bool) -> Option<StreamError> {
         let server_done = !matches!(self.server.try_wait(), Ok(None));
         let decoder_done = !matches!(self.decoder.try_wait(), Ok(None));
         if !(server_done || decoder_done || self.state.ended.load(Ordering::Relaxed)) {
@@ -231,16 +319,27 @@ impl Stream {
         // Deja que los hilos lectores alcancen las últimas líneas.
         thread::sleep(Duration::from_millis(150));
         let log = self.log.lock().unwrap();
-        Some(failure(&log, link, saver).unwrap_or_else(|| session::explain("WARN: Device disconnected", link, saver)))
+        Some(failure(&log, link, saver).unwrap_or_else(|| {
+            #[cfg(target_os = "linux")]
+            let detail = stream_log::explain("WARN: Device disconnected", link, saver);
+            #[cfg(windows)]
+            let detail = "La transmisión se cerró sin información sobre la causa.";
+            StreamError::new(StreamProblem::Unknown, detail)
+        }))
     }
+}
 
+impl Drop for Stream {
     /// Cierra la conexión (con eso el servidor termina en el teléfono y apaga
     /// la cámara), adb, ffmpeg y el túnel.
-    fn stop(mut self, serial: &str) {
+    fn drop(&mut self) {
         let _ = self.socket.shutdown(Shutdown::Both);
-        session::stop_child(&mut self.server);
-        session::stop_child(&mut self.decoder);
-        remove_forward(serial, self.port);
+        stop_child(&mut self.server);
+        stop_child(&mut self.decoder);
+        if let Some(reader) = self.reader.take() {
+            let _ = reader.join();
+        }
+        remove_forward(&self.serial, self.port);
     }
 }
 
@@ -248,6 +347,7 @@ fn remove_forward(serial: &str, port: u16) {
     let _ = sys::run_for("adb", &["-s", serial, "forward", "--remove", &format!("tcp:{port}")], Duration::from_secs(3));
 }
 
+#[cfg(target_os = "linux")]
 pub struct Direct {
     /// `None` mientras la cámara está en pausa.
     stream: Option<Stream>,
@@ -259,6 +359,7 @@ pub struct Direct {
     pub with_mic: bool,
 }
 
+#[cfg(target_os = "linux")]
 impl Direct {
     pub fn start(
         serial: &str,
@@ -267,12 +368,12 @@ impl Direct {
         options: &Options,
         capture: &Capture,
     ) -> Result<Direct, String> {
-        let stream = Stream::open(serial, link, options, capture, true)?;
+        let stream = Stream::open(serial, link, options, capture, true, Output::Relay)?;
         let audio = if options.mic {
             match Session::audio_only(serial, link, cam) {
                 Ok(audio) => Some(audio),
                 Err(problem) => {
-                    stream.stop(serial);
+                    drop(stream);
                     return Err(problem);
                 }
             }
@@ -291,7 +392,7 @@ impl Direct {
 
     /// Ya llegó video del teléfono al puente.
     pub fn is_live(&self) -> bool {
-        self.stream.as_ref().is_some_and(|stream| stream.state.live.load(Ordering::Relaxed))
+        self.stream.as_ref().is_some_and(Stream::is_live)
     }
 
     /// La cámara del teléfono está apagada por la pausa automática.
@@ -301,9 +402,7 @@ impl Direct {
 
     /// Apaga la cámara del teléfono. El micrófono sigue.
     pub fn pause(&mut self) {
-        if let Some(stream) = self.stream.take() {
-            stream.stop(&self.serial);
-        }
+        drop(self.stream.take());
     }
 
     /// Vuelve a arrancar el video con otras opciones (otro ángulo), sin tocar
@@ -316,7 +415,7 @@ impl Direct {
     /// Vuelve a prender la cámara del teléfono después de una pausa.
     pub fn resume(&mut self, options: &Options, capture: &Capture) -> Result<(), String> {
         if self.stream.is_none() {
-            self.stream = Some(Stream::open(&self.serial, self.link, options, capture, false)?);
+            self.stream = Some(Stream::open(&self.serial, self.link, options, capture, false, Output::Relay)?);
         }
         Ok(())
     }
@@ -324,7 +423,7 @@ impl Direct {
     /// Si el video (o el micrófono) se cortó, el motivo.
     pub fn finished(&mut self) -> Option<Result<(), String>> {
         if let Some(problem) = self.stream.as_mut().and_then(|stream| stream.finished(self.link, self.saver)) {
-            return Some(Err(problem));
+            return Some(Err(problem.into()));
         }
         if let Some(audio) = &mut self.audio {
             if let Some(outcome) = audio.finished() {
@@ -378,13 +477,25 @@ fn connect(port: u16, server: &mut Child) -> Result<TcpStream, ()> {
 
 /// ffmpeg lee H.264 por su entrada y escribe yuv4mpeg por su salida. Con un
 /// solo hilo de decodificación no junta cuadros (cada hilo más los retrasa).
-fn spawn_decoder(log: &Arc<Mutex<Log>>) -> Result<Child, String> {
-    let mut command = Command::new("ffmpeg");
+fn spawn_decoder(log: &Arc<Mutex<Log>>, output: &Output, _options: &Options) -> Result<Child, String> {
+    let mut command = crate::plat::command("ffmpeg".as_ref());
+    command.args(["-hide_banner", "-loglevel", "error"]);
+    // En Windows, nobuffer descarta el primer cuadro clave durante la detección
+    // de H.264. Si el teléfono tarda en enviar otro, no llega imagen a la app.
+    #[cfg(target_os = "linux")]
+    command.args(["-fflags", "nobuffer"]);
     command
-        .args(["-hide_banner", "-loglevel", "error"])
-        .args(["-fflags", "nobuffer", "-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0"])
+        .args(["-flags", "low_delay", "-probesize", "32", "-analyzeduration", "0"])
         .args(["-threads", "1", "-f", "h264", "-i", "pipe:0"])
-        .args(["-map", "0:v:0", "-fps_mode", "passthrough", "-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe", "pipe:1"])
+        .args(["-map", "0:v:0", "-fps_mode", "passthrough"]);
+    match output {
+        #[cfg(target_os = "linux")]
+        Output::Relay => command.args(["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe"]),
+        #[cfg(windows)]
+        Output::Camera(_) => command.args(crate::plat::windows_camera::decoder_args(_options)),
+    };
+    command
+        .arg("pipe:1")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -404,6 +515,7 @@ fn spawn_decoder(log: &Arc<Mutex<Log>>) -> Result<Child, String> {
 }
 
 /// Lee los cuadros de ffmpeg y los entrega (al puente, `relay::deliver`).
+#[cfg(any(target_os = "linux", test))]
 fn read_frames(
     output: impl Read,
     state: &State,
@@ -431,6 +543,7 @@ fn read_frames(
 }
 
 /// Del encabezado `YUV4MPEG2 W1280 H720 F30:1 ...` saca el ancho y el alto.
+#[cfg(any(target_os = "linux", test))]
 fn y4m_size(header: &[u8]) -> Option<(usize, usize)> {
     let text = std::str::from_utf8(header).ok()?;
     let mut fields = text.split_whitespace();
@@ -449,18 +562,66 @@ fn y4m_size(header: &[u8]) -> Option<(usize, usize)> {
 }
 
 /// El motivo más claro que dejó el servidor (o ffmpeg) en el registro.
-fn failure(log: &Log, link: Link, saver: bool) -> Option<String> {
+fn failure(log: &Log, link: Link, saver: bool) -> Option<StreamError> {
+    #[cfg(windows)]
+    if let Some((problem, raw)) = log.lines.iter().rev().find_map(|line| {
+        let problem = stream_problem(line);
+        matches!(problem, StreamProblem::CameraBlocked | StreamProblem::CameraBusy |
+            StreamProblem::CaptureFormat | StreamProblem::AndroidVersion | StreamProblem::Authorization)
+            .then_some((problem, line))
+    }) {
+        return Some(StreamError::new(problem, stream_log::explain(raw, link, saver)));
+    }
     let raw = log
         .lines
         .iter()
         .rev()
-        .find(|line| session::camera_rejected(line))
+        .find(|line| stream_log::camera_rejected(line))
         .or(log.last_error.as_ref())
         .or(log.last_warning.as_ref())?;
-    Some(session::explain(raw, link, saver))
+    Some(StreamError::new(stream_problem(raw), stream_log::explain(raw, link, saver)))
+}
+
+fn adb_stream_error(action: &str, detail: &str) -> StreamError {
+    let problem = if stream_problem(detail) == StreamProblem::Authorization {
+        StreamProblem::Authorization
+    } else {
+        StreamProblem::Transport
+    };
+    StreamError::new(problem, format!("{action}: {detail}"))
+}
+
+fn stream_problem(raw: &str) -> StreamProblem {
+    let line = raw.to_ascii_lowercase();
+    if line.contains("not supported before android 12") {
+        StreamProblem::AndroidVersion
+    } else if ["camera_disabled", "camera is disabled", "camera permission denied", "camera access denied"]
+        .iter().any(|message| line.contains(message))
+    {
+        StreamProblem::CameraBlocked
+    } else if ["camera_in_use", "max_cameras_in_use", "camera is already in use"]
+        .iter().any(|message| line.contains(message))
+    {
+        StreamProblem::CameraBusy
+    } else if line.contains("not supported by hal")
+        || line.contains("no matching camera")
+        || (line.contains("camera") && ["size", "fps"].iter().any(|message| line.contains(message))
+            && ["error", "failed", "not supported", "no matching"].iter().any(|message| line.contains(message)))
+    {
+        StreamProblem::CaptureFormat
+    } else if line.contains("unauthorized") {
+        StreamProblem::Authorization
+    } else if ["device disconnected", "device offline", "could not find any adb device", "connection reset by peer"]
+        .iter().any(|message| line.contains(message))
+    {
+        StreamProblem::Transport
+    } else {
+        StreamProblem::Unknown
+    }
 }
 
 /// Si Ixtli muere de golpe, el kernel cierra también este proceso.
+#[cfg(target_os = "linux")]
 fn die_with_parent(command: &mut Command) {
     // SAFETY: `prctl` es seguro de llamar después de `fork`.
     unsafe {
@@ -471,9 +632,30 @@ fn die_with_parent(command: &mut Command) {
     }
 }
 
+#[cfg(windows)]
+fn die_with_parent(_: &mut Command) {}
+
+#[cfg(target_os = "linux")]
+use crate::session::stop_child;
+
+#[cfg(windows)]
+fn stop_child(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_camera_errors_without_treating_information_as_a_failure() {
+        assert_eq!(stream_problem("[server] INFO: Camera size 1920x1080"), StreamProblem::Unknown);
+        assert_eq!(stream_problem("CameraAccessException: CAMERA_DISABLED (1)"), StreamProblem::CameraBlocked);
+        assert_eq!(stream_problem("CameraAccessException: CAMERA_IN_USE (4)"), StreamProblem::CameraBusy);
+        assert_eq!(stream_problem("[server] ERROR: Camera FPS not supported"), StreamProblem::CaptureFormat);
+        assert_eq!(stream_problem("adb: device unauthorized"), StreamProblem::Authorization);
+    }
     use crate::config::Facing;
 
     #[test]
