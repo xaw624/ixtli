@@ -5,7 +5,7 @@ Usa tu celular Android como **cámara web y micrófono** en Linux, con un clic.
 [English](README.en.md)
 
 [Ixtli para Windows 10 x64](docs/windows.md): instalador, vinculación por QR,
-vista previa en Ixtli y cámara virtual DirectShow a 720p o 1080p.
+vista previa, cámara virtual DirectShow y micrófono virtual con VB-CABLE.
 
 *Ixtli* significa «rostro» u «ojo» en náhuatl.
 
@@ -17,13 +17,13 @@ cualquier otro programa.
 
 - No hay que instalar ninguna app en el teléfono.
 - Cámara frontal o trasera, en 720p o 1080p.
+- Salida en 16:9, 4:3 o 9:16, con la imagen completa o recortada para llenar el cuadro.
 - Modo ahorro (cerca de 480p y 15 cuadros por segundo) para gastar menos batería.
 - Batería del teléfono en la ventana, con un aviso cuando baja de 20 %.
 - Elegir otro lente (por ejemplo, el gran angular), si el teléfono lo deja usar.
 - La pantalla del teléfono se apaga sola mientras la cámara está encendida, para
   gastar menos batería. Desbloquearlo la vuelve a prender.
-- Giro de la imagen: automático según la posición del teléfono, en cuartos de vuelta,
-  a un ángulo personalizado y con efecto espejo.
+- Giro de la imagen por posición del teléfono o sensor, con ángulo personalizado y espejo.
 - Vista previa dentro de la ventana, que se puede desacoplar a una ventana aparte.
 - Micrófono del teléfono como micrófono virtual.
 - Conexión por cable USB o por WiFi, incluso sin cable desde el principio (vinculando con un código QR).
@@ -206,9 +206,22 @@ ixtli --help
 
 Al apagar o cerrar Ixtli se cierra `scrcpy` y se quita el micrófono virtual.
 
+## Actualizaciones en Linux
+
+Ixtli comprueba GitHub Releases al abrirse y cada seis horas. También puedes
+buscar una versión desde **Actualizaciones**. Si hay una versión nueva, descárgala
+y pulsa **Instalar** con la cámara apagada. Ixtli verifica el tamaño y el SHA-256
+antes de instalar.
+
+Si instalaste el `.deb`, Ixtli pide autorización mediante `pkexec` y usa APT
+para actualizar el paquete. Instala `pkexec` si omitiste los paquetes recomendados.
+Si ejecutas el binario portátil de Linux x86-64, Ixtli lo reemplaza en su
+carpeta, donde tu usuario necesita permiso de escritura. Después de instalar,
+cierra y vuelve a abrir Ixtli.
+
 ## Limitaciones
 
-- La versión para Windows 10 es experimental y todavía no incluye micrófono virtual.
+- En Windows 10 necesitas VB-CABLE para usar el micrófono virtual.
 - Por WiFi la imagen depende de la red: si se traba, usa 720p o el cable.
 - La cámara virtual se pierde al reiniciar la computadora; Ixtli la vuelve a activar
   cuando hace falta.

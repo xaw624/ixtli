@@ -5,8 +5,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const RELEASE_URL: &str = "https://github.com/xaw624/ixtli/releases";
-const MAX_INSTALLER_SIZE: u64 = 128 * 1024 * 1024;
+use crate::update::{self, Version, MAX_INSTALLER_SIZE, RELEASE_URL};
 
 // Solo devuelve los campos que necesita Ixtli para identificar el instalador.
 const READ_RELEASE: &str = r#"
@@ -37,24 +36,6 @@ $ProgressPreference = 'SilentlyContinue'
 Invoke-WebRequest -UseBasicParsing -Uri $env:IXTLI_ASSET_URL -OutFile $env:IXTLI_ASSET_TEMP `
     -TimeoutSec 45 -MaximumRedirection 5 -ErrorAction Stop
 "#;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct Version([u32; 3]);
-
-impl Version {
-    fn parse(value: &str) -> Option<Self> {
-        let mut segments = value.split('.');
-        let mut numbers = [0; 3];
-        for number in &mut numbers {
-            let part = segments.next()?;
-            if !part.bytes().all(|byte| byte.is_ascii_digit()) || (part.len() > 1 && part.starts_with('0')) {
-                return None;
-            }
-            *number = part.parse().ok()?;
-        }
-        segments.next().is_none().then_some(Self(numbers))
-    }
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Release {
@@ -95,8 +76,7 @@ fn parse_release(output: &str, current: Version) -> Result<Check, String> {
     if remote <= current {
         return Ok(Check::Current);
     }
-    let digest = lines.next().and_then(|line| line.trim().strip_prefix("sha256:"))
-        .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()));
+    let digest = lines.next().and_then(|line| update::digest(line.trim()));
     let size = lines.next().and_then(|line| line.trim().parse::<u64>().ok())
         .filter(|bytes| (1..=MAX_INSTALLER_SIZE).contains(bytes));
     match (digest, size) {
@@ -250,7 +230,7 @@ mod tests {
 
     #[test]
     fn only_offers_a_newer_stable_version_with_a_verified_windows_asset() {
-        let current = Version([0, 2, 9]);
+        let current = Version::parse("0.2.9").unwrap();
         let sha = "ab".repeat(32);
         let metadata = format!("v0.2.10\nsha256:{sha}\n42\n");
         let Check::Available(release) = parse_release(&metadata, current).unwrap() else { panic!("falta la actualización"); };

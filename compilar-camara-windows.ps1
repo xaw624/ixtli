@@ -18,6 +18,8 @@ if ($LASTEXITCODE -ne 0 -or $actualRevision -ne $revision) {
 }
 git -C $source apply (Join-Path $native 'softcam-ixtli.patch')
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo aplicar la identidad del filtro Ixtli.' }
+git -C $source apply (Join-Path $native 'softcam-lectores.patch')
+if ($LASTEXITCODE -ne 0) { throw 'No se pudo aplicar la detección de lectores del filtro Ixtli.' }
 
 if ($MinGWBin) {
     $bin = (Resolve-Path -LiteralPath $MinGWBin).Path

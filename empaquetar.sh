@@ -33,7 +33,7 @@ Maintainer: Uriel Moguel <xaw624@users.noreply.github.com>
 Section: video
 Priority: optional
 Installed-Size: $size
-Depends: libc6, libgcc-s1, scrcpy (>= 3.0), adb, v4l2loopback-dkms, pulseaudio-utils, kmod, libxkbcommon0, libwayland-client0 | libx11-6
+Depends: libc6, libgcc-s1, scrcpy (>= 3.0), adb, v4l2loopback-dkms, pulseaudio-utils, kmod, curl, libxkbcommon0, libwayland-client0 | libx11-6
 Recommends: pkexec, linux-headers-amd64 | linux-headers-generic
 Homepage: https://github.com/xaw624/ixtli
 Description: Usa tu celular Android como cámara web y micrófono

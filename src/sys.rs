@@ -1,5 +1,6 @@
 //! Consultas al sistema: programas instalados, teléfono y cámara virtual.
 
+use std::io::{self, Read};
 use std::process::Stdio;
 use std::sync::Mutex;
 use std::thread;
@@ -49,10 +50,21 @@ fn output_for(bin: &std::ffi::OsStr, args: &[&str], limit: Duration) -> Result<s
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| launch_failure(bin, e))?;
+    // Lee ambas tuberías mientras corre el proceso. La lista de lentes y
+    // tamaños puede superar el búfer de la tubería de Windows.
+    let collect = |mut pipe: Box<dyn Read + Send>| {
+        thread::spawn(move || -> io::Result<Vec<u8>> {
+            let mut bytes = Vec::new();
+            pipe.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        })
+    };
+    let stdout = collect(Box::new(child.stdout.take().unwrap()));
+    let stderr = collect(Box::new(child.stderr.take().unwrap()));
     let deadline = Instant::now() + limit;
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(status)) => break status,
             Ok(None) if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -63,10 +75,20 @@ fn output_for(bin: &std::ffi::OsStr, args: &[&str], limit: Duration) -> Result<s
                 });
             }
             Ok(None) => thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Err(launch_failure(bin, e)),
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(launch_failure(bin, e));
+            }
         }
-    }
-    child.wait_with_output().map_err(|e| launch_failure(bin, e))
+    };
+    let read = |reader: thread::JoinHandle<io::Result<Vec<u8>>>| {
+        reader.join()
+            .map_err(|_| io::Error::other("no se pudo leer la salida"))
+            .and_then(|result| result)
+            .map_err(|e| launch_failure(bin, e))
+    };
+    Ok(std::process::Output { status, stdout: read(stdout)?, stderr: read(stderr)? })
 }
 
 fn launch_failure(bin: &std::ffi::OsStr, error: std::io::Error) -> Failure {
@@ -624,13 +646,13 @@ impl PhoneCamera {
 ///
 /// Si dos hilos preguntan a la vez, el segundo espera la respuesta del
 /// primero en lugar de abrir otro scrcpy.
-#[cfg(target_os = "linux")]
 pub fn phone_cameras(serial: &str) -> Option<Vec<PhoneCamera>> {
     static KNOWN: Mutex<Vec<(String, Vec<PhoneCamera>)>> = Mutex::new(Vec::new());
     let mut known = KNOWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((_, cameras)) = known.iter().find(|(id, _)| id == serial) {
         return Some(cameras.clone());
     }
+    #[cfg(target_os = "linux")]
     let _turn = scrcpy_turn();
     let output = output_for(
         std::ffi::OsStr::new("scrcpy"),

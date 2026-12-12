@@ -14,7 +14,8 @@ use libloading::os::windows::{
 };
 
 use super::windows_diagnostics::{Diagnostic, Issue};
-use crate::config::{Capture, Options, Quality, Rotation};
+use super::windows_audio::Microphone;
+use crate::config::{Options, Rotation, PAUSE_AFTER};
 use crate::direct::{Output, Stream};
 use crate::plat::tool_path;
 use crate::sys::{self, Link};
@@ -26,14 +27,18 @@ const START_TIMEOUT: Duration = Duration::from_secs(15);
 const FRAME_TIMEOUT: Duration = Duration::from_secs(4);
 const STABLE_AFTER: Duration = Duration::from_secs(30);
 const MAX_RETRIES: u8 = 2;
+const SAVER_FPS: u16 = 15;
+const TURN_EVERY: Duration = Duration::from_millis(1500);
 
 type Create = unsafe extern "C" fn(i32, i32, f32) -> *mut c_void;
 type Delete = unsafe extern "C" fn(*mut c_void);
 type SendFrame = unsafe extern "C" fn(*mut c_void, *const c_void);
+type HasReader = unsafe extern "C" fn(*mut c_void) -> bool;
 
 pub(crate) struct Camera {
     handle: *mut c_void,
     send: SendFrame,
+    has_reader: Option<HasReader>,
     delete: Delete,
     _library: Library,
     preview: Arc<Preview>,
@@ -41,9 +46,10 @@ pub(crate) struct Camera {
     height: usize,
 }
 
-// Un solo lector usa el emisor a la vez. El mutex conserva el mismo emisor al
-// reconectar, y el último dueño lo libera después de cerrar el lector.
+// Escribe un solo hilo a la vez. El filtro sincroniza la consulta de lectores
+// con su memoria compartida y el último dueño libera el emisor.
 unsafe impl Send for Camera {}
+unsafe impl Sync for Camera {}
 
 impl Camera {
     fn open(
@@ -71,6 +77,7 @@ impl Camera {
             let create = *library.get::<Create>(b"scCreateCamera").map_err(error)?;
             let delete = *library.get::<Delete>(b"scDeleteCamera").map_err(error)?;
             let send = *library.get::<SendFrame>(b"scSendFrame").map_err(error)?;
+            let has_reader = library.get::<HasReader>(b"scHasActiveReader").ok().map(|symbol| *symbol);
             let handle = create(width as i32, height as i32, f32::from(fps));
             if handle.is_null() {
                 return Err("No pude iniciar la cámara virtual Ixtli. Cierra otra instancia de Ixtli e inténtalo de nuevo.".into());
@@ -78,6 +85,7 @@ impl Camera {
             Ok(Self {
                 handle,
                 send,
+                has_reader,
                 delete,
                 _library: library,
                 preview,
@@ -85,6 +93,27 @@ impl Camera {
                 height,
             })
         }
+    }
+
+    fn watched(&self) -> bool {
+        self.preview.wanted.load(Ordering::Relaxed)
+            || self.has_reader.is_none_or(|read| {
+                // SAFETY: este Camera mantiene vivo el emisor y su biblioteca.
+                unsafe { read(self.handle) }
+            })
+    }
+
+    fn show_pause(&self) {
+        let mut frame = vec![24; self.width * self.height * 3];
+        let bar = self.width.min(self.height) / 20;
+        let middle = self.width / 2;
+        for y in self.height / 2 - bar * 2..self.height / 2 + bar * 2 {
+            let from = y * self.width;
+            frame[(from + middle - bar * 2) * 3..(from + middle - bar) * 3].fill(200);
+            frame[(from + middle + bar) * 3..(from + middle + bar * 2) * 3].fill(200);
+        }
+        // SAFETY: el lector de FFmpeg ya se cerró y el cuadro es BGR24.
+        unsafe { (self.send)(self.handle, frame.as_ptr().cast()) };
     }
 
     pub(crate) fn feed(&self, mut source: impl Read, mut on_frame: impl FnMut()) -> io::Result<()> {
@@ -110,19 +139,7 @@ impl Camera {
 struct Preview {
     wanted: AtomicBool,
     latest: Mutex<Option<image::Handle>>,
-    framing: Mutex<Framing>,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Framing {
-    rotation: Rotation,
-    fill: bool,
-}
-
-impl From<&Options> for Framing {
-    fn from(options: &Options) -> Self {
-        Self { rotation: options.rotation, fill: options.fill_frame }
-    }
+    settings: Mutex<Options>,
 }
 
 fn preview_image(bgr: &[u8], width: usize, height: usize) -> image::Handle {
@@ -156,13 +173,14 @@ fn read_frame(mut source: impl Read, frame: &mut [u8]) -> io::Result<bool> {
     }
 }
 
-pub(crate) fn decoder_args(options: &Options) -> Vec<String> {
-    let (width, height) = output_size(options);
-    let mut filters = Vec::new();
-    if options.saver {
-        // La cámara y el codificador de Android conservan el perfil normal.
-        // Se descartan cuadros antes de girar, escalar y convertir a BGR.
-        filters.push(r"select=not(mod(n\,2))");
+pub(crate) fn decoder_args(options: &Options, capture_fps: u16) -> Vec<String> {
+    let (width, height) = options.output_size();
+    let mut filters: Vec<&str> = Vec::new();
+    let limit;
+    if options.saver && capture_fps > SAVER_FPS {
+        // Si la cámara no acepta 15 fps, descarta cuadros antes de convertirlos.
+        limit = format!(r"select=lt(mod(n*{SAVER_FPS}\,{capture_fps})\,{SAVER_FPS})");
+        filters.push(&limit);
     }
     filters.extend_from_slice(match options.rotation.degrees(options.facing, None) {
         90 => &["transpose=clock"],
@@ -191,8 +209,12 @@ pub(crate) fn decoder_args(options: &Options) -> Vec<String> {
     ]
 }
 
-pub(crate) enum Event {
+pub(super) enum Event {
     Live,
+    Paused,
+    Resuming,
+    PauseUnavailable,
+    Microphone(Result<(), String>),
     Recovering,
     NoticeUnavailable,
     Finished(Result<(), Diagnostic>),
@@ -201,7 +223,7 @@ pub(crate) enum Event {
 pub(crate) struct Video {
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
-    pub(crate) events: mpsc::Receiver<Event>,
+    pub(super) events: mpsc::Receiver<Event>,
     preview: Arc<Preview>,
 }
 
@@ -213,7 +235,7 @@ impl Video {
         let preview = Arc::new(Preview {
             wanted: AtomicBool::new(options.preview),
             latest: Mutex::new(None),
-            framing: Mutex::new(Framing::from(&options)),
+            settings: Mutex::new(options),
         });
         let frame_output = preview.clone();
         let thread = thread::spawn(move || {
@@ -244,7 +266,15 @@ impl Video {
     }
 
     pub(crate) fn set_framing(&self, options: &Options) {
-        *self.preview.framing.lock().unwrap() = Framing::from(options);
+        *self.preview.settings.lock().unwrap() = *options;
+    }
+
+    pub(super) fn set_auto_pause(&self, pause: bool) {
+        self.preview.settings.lock().unwrap().auto_pause = pause;
+    }
+
+    pub(super) fn set_microphone(&self, enabled: bool) {
+        self.preview.settings.lock().unwrap().mic = enabled;
     }
 }
 
@@ -255,27 +285,6 @@ impl Drop for Video {
             let _ = worker.join();
         }
     }
-}
-
-fn capture_settings(options: &Options) -> Capture {
-    Capture {
-        camera_id: None,
-        size: output_quality(options).size().into(),
-        fps: 30,
-        bit_rate: options.saver.then_some("2M"),
-    }
-}
-
-pub(super) fn output_quality(options: &Options) -> Quality {
-    if options.saver {
-        Quality::Hd
-    } else {
-        options.quality
-    }
-}
-
-pub(super) fn output_size(options: &Options) -> (usize, usize) {
-    options.aspect.frame(output_quality(options))
 }
 
 struct PhoneNotice {
@@ -336,18 +345,35 @@ fn run_video(
     if tool_path("ffmpeg.exe").is_none() {
         return Err(Diagnostic::with_detail(Issue::Decoder, "No encontré ffmpeg.exe."));
     }
-    let capture = capture_settings(options);
-    let fps = if options.saver { 15 } else { capture.fps };
-    let camera = Camera::open(preview.clone(), output_size(options), fps)
+    let fps = if options.saver { SAVER_FPS } else { options.capture(None).fps };
+    let camera = Camera::open(preview.clone(), options.output_size(), fps)
         .map_err(|detail| Diagnostic::with_detail(Issue::VirtualCamera, detail))?;
-    let camera = Arc::new(Mutex::new(camera));
-    let mut had_video = false;
-    let mut retries = 0;
+    let camera = Arc::new(camera);
+    if camera.has_reader.is_none() {
+        let _ = events.send(Event::PauseUnavailable);
+    }
+    let mut status = CaptureStatus::default();
     let mut needs_push = true;
-    let mut notice = None;
+    let mut was_auto = false;
     while !stop.load(Ordering::Relaxed) {
-        let framing = *preview.framing.lock().unwrap();
-        let active = Options { rotation: framing.rotation, fill_frame: framing.fill, ..*options };
+        let configured = *preview.settings.lock().unwrap();
+        status.sync_microphone(configured.mic, serial, link, events);
+        let mut active = configured;
+        let auto = configured.rotation == Rotation::Auto;
+        if auto {
+            if !was_auto {
+                status.device_quarters = sys::phone_rotation(serial);
+            }
+            active.rotation = Rotation::Fixed(
+                configured.rotation.degrees(configured.facing, status.device_quarters),
+            );
+        }
+        was_auto = auto;
+        let cameras = active.needs_cameras().then(|| sys::phone_cameras(serial)).flatten();
+        let capture = active.capture(cameras.as_deref());
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         preview.latest.lock().unwrap().take();
         let result = Stream::open(
             serial, link, &active, &capture, needs_push, Output::Camera(camera.clone()),
@@ -355,15 +381,47 @@ fn run_video(
         .map_err(|error| Diagnostic::capture(error, link))
         .and_then(|mut stream| {
             needs_push = false;
-            monitor(&mut stream, serial, link, &active, stop, events, &mut had_video, &mut retries, &preview.framing, &mut notice)
+            monitor(&mut stream, serial, link, &configured, stop, events, &camera, &mut status)
         });
         match result {
             Ok(StreamEnd::Stop) => return Ok(()),
+            Ok(StreamEnd::Pause) => {
+                camera.show_pause();
+                status.notice.take();
+                let _ = events.send(Event::Paused);
+                let mut last_check = Instant::now();
+                let mut missed = 0;
+                while !stop.load(Ordering::Relaxed) && !camera.watched() {
+                    let settings = *preview.settings.lock().unwrap();
+                    if !settings.auto_pause {
+                        break;
+                    }
+                    status.sync_microphone(settings.mic, serial, link, events);
+                    if last_check.elapsed() >= Duration::from_secs(10) {
+                        missed = if sys::reachable(serial) { 0 } else { missed + 1 };
+                        last_check = Instant::now();
+                        if missed >= 2 {
+                            return Err(Diagnostic::new(Issue::Transport(link)));
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if !stop.load(Ordering::Relaxed) {
+                    was_auto = false;
+                    status.resuming = true;
+                    status.retries = 0;
+                    let _ = events.send(Event::Resuming);
+                }
+            }
             // El consumidor conserva el mismo filtro DirectShow y sus dimensiones.
-            Ok(StreamEnd::ApplyFraming) => retries = 0,
+            Ok(StreamEnd::ApplyFraming) => status.retries = 0,
             Err(_) if stop.load(Ordering::Relaxed) => return Ok(()),
-            Err(_) if options.saver && had_video && retries < MAX_RETRIES => {
-                retries += 1;
+            Err(ref problem) if status.had_video && status.retries < MAX_RETRIES
+                && (options.saver || status.resuming && matches!(
+                    problem.issue, Issue::CameraBusy | Issue::NoVideo | Issue::Transport(_),
+                )) =>
+            {
+                status.retries += 1;
                 let _ = events.send(Event::Recovering);
                 for _ in 0..5 {
                     if stop.load(Ordering::Relaxed) {
@@ -380,55 +438,98 @@ fn run_video(
 
 enum StreamEnd {
     Stop,
+    Pause,
     ApplyFraming,
+}
+
+#[derive(Default)]
+struct CaptureStatus {
+    had_video: bool,
+    resuming: bool,
+    retries: u8,
+    notice: Option<PhoneNotice>,
+    device_quarters: Option<u8>,
+    microphone: Option<Microphone>,
+}
+
+impl CaptureStatus {
+    fn sync_microphone(&mut self, enabled: bool, serial: &str, link: Link, events: &mpsc::Sender<Event>) {
+        if !enabled {
+            self.microphone.take();
+        } else if self.microphone.is_none() {
+            let events = events.clone();
+            self.microphone = Some(Microphone::start(serial, link, move |result| {
+                let _ = events.send(Event::Microphone(result));
+            }));
+        }
+    }
 }
 
 fn monitor(
     stream: &mut Stream,
     serial: &str,
     link: Link,
-    options: &Options,
+    configured: &Options,
     stop: &AtomicBool,
     events: &mpsc::Sender<Event>,
-    had_video: &mut bool,
-    retries: &mut u8,
-    framing: &Mutex<Framing>,
-    notice: &mut Option<PhoneNotice>,
+    camera: &Camera,
+    status: &mut CaptureStatus,
 ) -> Result<StreamEnd, Diagnostic> {
     let started = Instant::now();
     let mut first_frame = None::<Instant>;
     let mut last_frame = started;
-    let active = Framing::from(options);
+    let mut last_turn = started;
+    let mut unwatched_since = None::<Instant>;
+    let active = configured.rotation.degrees(configured.facing, status.device_quarters);
     while !stop.load(Ordering::Relaxed) {
-        if *framing.lock().unwrap() != active {
+        let settings = *camera.preview.settings.lock().unwrap();
+        let capture = Options { auto_pause: configured.auto_pause, mic: configured.mic, ..settings };
+        if capture != *configured {
             return Ok(StreamEnd::ApplyFraming);
         }
-        if let Some(problem) = stream.finished(link, options.saver) {
+        status.sync_microphone(settings.mic, serial, link, events);
+        if let Some(problem) = stream.finished(link, configured.saver) {
             return Err(Diagnostic::capture(problem, link));
         }
         if stream.received_frame() {
             last_frame = Instant::now();
             if first_frame.is_none() {
                 first_frame = Some(last_frame);
-                *had_video = true;
+                status.had_video = true;
+                status.resuming = false;
                 let _ = events.send(Event::Live);
-                if notice.is_none() {
-                    *notice = PhoneNotice::start(serial);
+                if status.notice.is_none() {
+                    status.notice = PhoneNotice::start(serial);
                 }
-                if notice.is_none() {
+                if status.notice.is_none() {
                     let _ = events.send(Event::NoticeUnavailable);
                 }
             } else if first_frame.is_some_and(|first| first.elapsed() >= STABLE_AFTER) {
-                *retries = 0;
+                status.retries = 0;
             }
-            if notice.as_mut().is_some_and(|notice| notice.pulse().is_err()) {
-                *notice = None;
+            if status.notice.as_mut().is_some_and(|notice| notice.pulse().is_err()) {
+                status.notice = None;
                 let _ = events.send(Event::NoticeUnavailable);
             }
         } else if first_frame.is_none() && started.elapsed() >= START_TIMEOUT {
             return Err(Diagnostic::with_detail(Issue::NoVideo, "El teléfono se conectó, pero no llegaron cuadros de video."));
         } else if first_frame.is_some() && last_frame.elapsed() >= FRAME_TIMEOUT {
             return Err(Diagnostic::with_detail(Issue::NoVideo, "Dejaron de llegar cuadros de video."));
+        }
+        if first_frame.is_some() && settings.auto_pause && !camera.watched() {
+            if unwatched_since.get_or_insert_with(Instant::now).elapsed() >= PAUSE_AFTER {
+                return Ok(StreamEnd::Pause);
+            }
+        } else {
+            unwatched_since = None;
+        }
+        if first_frame.is_some() && configured.rotation == Rotation::Auto && last_turn.elapsed() >= TURN_EVERY {
+            status.device_quarters = sys::phone_rotation(serial).or(status.device_quarters);
+            last_turn = Instant::now();
+            let degrees = configured.rotation.degrees(configured.facing, status.device_quarters);
+            if active != degrees {
+                return Ok(StreamEnd::ApplyFraming);
+            }
         }
         thread::sleep(Duration::from_millis(100));
     }
@@ -482,26 +583,27 @@ mod tests {
             saver: true,
             ..Options::default()
         };
-        let capture = capture_settings(&options);
+        let capture = options.capture(None);
         assert_eq!(
             (capture.size.as_str(), capture.fps, capture.bit_rate),
             ("1280x720", 30, Some("2M"))
         );
-        assert!(decoder_args(&options)[1].starts_with(r"select=not(mod(n\,2)),transpose=clock,hflip,scale=1280:720:"));
+        assert!(decoder_args(&options, capture.fps)[1].starts_with(r"select=lt(mod(n*15\,30)\,15),transpose=clock,hflip,scale=1920:1080:"));
+        assert!(decoder_args(&options, 15)[1].starts_with("transpose=clock,hflip,scale=1920:1080:"));
         let normal = Options { saver: false, ..options };
-        assert!(decoder_args(&normal)[1].starts_with("transpose=clock,hflip,scale=1920:1080:"));
+        assert!(decoder_args(&normal, 30)[1].starts_with("transpose=clock,hflip,scale=1920:1080:"));
     }
 
     #[test]
     fn output_aspect_and_fill_do_not_change_the_phone_capture() {
         use crate::config::Aspect;
         let options = Options { aspect: Aspect::Portrait, fill_frame: true, ..Options::default() };
-        assert_eq!(output_size(&options), (720, 1280));
-        assert_eq!(capture_settings(&options).size, "1280x720");
-        assert!(decoder_args(&options)[1].contains("crop=720:1280,setsar=1"));
+        assert_eq!(options.output_size(), (720, 1280));
+        assert_eq!(options.capture(None).size, "1280x720");
+        assert!(decoder_args(&options, 30)[1].contains("crop=720:1280,setsar=1"));
         let complete = Options { aspect: Aspect::Classic, fill_frame: false, ..options };
-        assert_eq!(output_size(&complete), (960, 720));
-        assert!(decoder_args(&complete)[1].contains("pad=960:720:"));
+        assert_eq!(complete.output_size(), (960, 720));
+        assert!(decoder_args(&complete, 30)[1].contains("pad=960:720:"));
     }
 
     #[test]

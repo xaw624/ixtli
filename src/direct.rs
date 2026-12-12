@@ -139,12 +139,8 @@ struct State {
 /// La transmisión de video: el servidor en el teléfono, el túnel y ffmpeg.
 /// Se puede cerrar y volver a abrir sin tocar el micrófono (pausa automática).
 pub(crate) struct Stream {
-    server: Child,
+    transport: Transport,
     decoder: Child,
-    socket: TcpStream,
-    port: u16,
-    serial: String,
-    log: Arc<Mutex<Log>>,
     state: Arc<State>,
     reader: Option<thread::JoinHandle<()>>,
 }
@@ -153,7 +149,7 @@ pub(crate) enum Output {
     #[cfg(target_os = "linux")]
     Relay,
     #[cfg(windows)]
-    Camera(Arc<Mutex<crate::plat::windows_camera::Camera>>),
+    Camera(Arc<crate::plat::windows_camera::Camera>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,74 +189,13 @@ impl Stream {
     pub(crate) fn open(
         serial: &str, link: Link, options: &Options, capture: &Capture, push: bool, output: Output,
     ) -> Result<Stream, StreamError> {
-        let server = server().ok_or_else(|| StreamError::new(StreamProblem::Scrcpy,
-            "No encontré el servidor de scrcpy (scrcpy-server) en esta computadora."))?;
-        if push {
-            sys::run_for(
-                "adb",
-                &["-s", serial, "push", &server.path.to_string_lossy(), REMOTE],
-                Duration::from_secs(20),
-            )
-            .map_err(|failure| adb_stream_error(
-                "No se pudo copiar el servidor de scrcpy al teléfono", &failure.message))?;
-        }
-        let scid = new_scid();
-        let socket_name = format!("localabstract:scrcpy_{scid:08x}");
-        let port = sys::run_for("adb", &["-s", serial, "forward", "tcp:0", &socket_name], Duration::from_secs(5))
-            .map_err(|failure| adb_stream_error(
-                "No se pudo abrir el túnel hacia el teléfono", &failure.message))?
-            .trim()
-            .parse::<u16>()
-            .map_err(|_| StreamError::new(StreamProblem::Transport,
-                "ADB no devolvió un puerto válido para el túnel hacia el teléfono."))?;
-
-        let log = Arc::new(Mutex::new(Log::default()));
-        let mut command = crate::plat::command("adb".as_ref());
-        command
-            .args(["-s", serial, "shell"])
-            .arg(format!("CLASSPATH={REMOTE}"))
-            .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
-            .args(server_args(&server.version, scid, options, capture))
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        die_with_parent(&mut command);
-        let mut child = match command.spawn() {
-            Ok(child) => child,
-            Err(e) => {
-                remove_forward(serial, port);
-                return Err(StreamError::new(StreamProblem::Transport,
-                    format!("No se pudo arrancar el servidor en el teléfono: {e}")));
-            }
-        };
-        if let Some(stdout) = child.stdout.take() {
-            stream_log::pump(stdout, log.clone());
-        }
-        if let Some(stderr) = child.stderr.take() {
-            stream_log::pump(stderr, log.clone());
-        }
-
-        let socket = match connect(port, &mut child) {
-            Ok(socket) => socket,
-            Err(()) => {
-                stop_child(&mut child);
-                remove_forward(serial, port);
-                thread::sleep(Duration::from_millis(150));
-                return Err(failure(&log.lock().unwrap(), link, options.saver)
-                    .unwrap_or_else(|| StreamError::new(StreamProblem::Unknown,
-                        "El servidor de scrcpy no respondió en el teléfono.")));
-            }
-        };
-
-        let mut decoder = match spawn_decoder(&log, &output, options) {
-            Ok(decoder) => decoder,
-            Err(problem) => {
-                let _ = socket.shutdown(Shutdown::Both);
-                stop_child(&mut child);
-                remove_forward(serial, port);
-                return Err(StreamError::new(StreamProblem::Decoder, problem));
-            }
-        };
+        let transport = Transport::open(serial, link, REMOTE, push, options.saver, |version, scid| {
+            server_args(version, scid, options, capture)
+        })?;
+        let log = &transport.log;
+        let socket = &transport.socket;
+        let mut decoder = spawn_decoder(log, &output, options, capture)
+            .map_err(|problem| StreamError::new(StreamProblem::Decoder, problem))?;
         let state = Arc::new(State::default());
         // Del teléfono a ffmpeg.
         if let (Some(mut input), Ok(mut from_phone)) = (decoder.stdin.take(), socket.try_clone()) {
@@ -286,7 +221,7 @@ impl Stream {
                     #[cfg(target_os = "linux")]
                     Output::Relay => read_frames(stdout, &state, relay::deliver),
                     #[cfg(windows)]
-                    Output::Camera(camera) => camera.lock().unwrap().feed(stdout, || {
+                    Output::Camera(camera) => camera.feed(stdout, || {
                         state.new_frame.store(true, Ordering::Relaxed);
                     }),
                 };
@@ -296,7 +231,7 @@ impl Stream {
                 state.ended.store(true, Ordering::Relaxed);
             })
         });
-        Ok(Stream { server: child, decoder, socket, port, serial: serial.to_owned(), log, state, reader })
+        Ok(Stream { transport, decoder, state, reader })
     }
 
     #[cfg(target_os = "linux")]
@@ -311,14 +246,14 @@ impl Stream {
 
     /// Si el video se cortó, el motivo.
     pub(crate) fn finished(&mut self, link: Link, saver: bool) -> Option<StreamError> {
-        let server_done = !matches!(self.server.try_wait(), Ok(None));
+        let server_done = !matches!(self.transport.child.try_wait(), Ok(None));
         let decoder_done = !matches!(self.decoder.try_wait(), Ok(None));
         if !(server_done || decoder_done || self.state.ended.load(Ordering::Relaxed)) {
             return None;
         }
         // Deja que los hilos lectores alcancen las últimas líneas.
         thread::sleep(Duration::from_millis(150));
-        let log = self.log.lock().unwrap();
+        let log = self.transport.log.lock().unwrap();
         Some(failure(&log, link, saver).unwrap_or_else(|| {
             #[cfg(target_os = "linux")]
             let detail = stream_log::explain("WARN: Device disconnected", link, saver);
@@ -333,12 +268,118 @@ impl Drop for Stream {
     /// Cierra la conexión (con eso el servidor termina en el teléfono y apaga
     /// la cámara), adb, ffmpeg y el túnel.
     fn drop(&mut self) {
-        let _ = self.socket.shutdown(Shutdown::Both);
-        stop_child(&mut self.server);
+        let _ = self.transport.socket.shutdown(Shutdown::Both);
         stop_child(&mut self.decoder);
         if let Some(reader) = self.reader.take() {
             let _ = reader.join();
         }
+    }
+}
+
+/// Mantiene el servidor, la conexión y el túnel ADB durante una sesión.
+pub(crate) struct Transport {
+    child: Child,
+    pub(crate) socket: TcpStream,
+    port: u16,
+    serial: String,
+    log: Arc<Mutex<Log>>,
+}
+
+impl Transport {
+    fn open(
+        serial: &str, link: Link, remote: &str, push: bool, saver: bool,
+        args: impl FnOnce(&str, u32) -> Vec<String>,
+    ) -> Result<Self, StreamError> {
+        let server = server().ok_or_else(|| StreamError::new(StreamProblem::Scrcpy,
+            "No encontré el servidor de scrcpy (scrcpy-server) en esta computadora."))?;
+        if push {
+            sys::run_for(
+                "adb",
+                &["-s", serial, "push", &server.path.to_string_lossy(), remote],
+                Duration::from_secs(20),
+            )
+            .map_err(|failure| adb_stream_error(
+                "No se pudo copiar el servidor de scrcpy al teléfono", &failure.message))?;
+        }
+        let scid = new_scid();
+        let socket_name = format!("localabstract:scrcpy_{scid:08x}");
+        let port = sys::run_for("adb", &["-s", serial, "forward", "tcp:0", &socket_name], Duration::from_secs(5))
+            .map_err(|failure| adb_stream_error(
+                "No se pudo abrir el túnel hacia el teléfono", &failure.message))?
+            .trim()
+            .parse::<u16>()
+            .map_err(|_| StreamError::new(StreamProblem::Transport,
+                "ADB no devolvió un puerto válido para el túnel hacia el teléfono."))?;
+
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut command = crate::plat::command("adb".as_ref());
+        command
+            .args(["-s", serial, "shell"])
+            .arg(format!("CLASSPATH={remote}"))
+            .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
+            .args(args(&server.version, scid))
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        die_with_parent(&mut command);
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                remove_forward(serial, port);
+                return Err(StreamError::new(StreamProblem::Transport,
+                    format!("No se pudo arrancar el servidor en el teléfono: {e}")));
+            }
+        };
+        if let Some(stdout) = child.stdout.take() {
+            stream_log::pump(stdout, log.clone());
+        }
+        if let Some(stderr) = child.stderr.take() {
+            stream_log::pump(stderr, log.clone());
+        }
+
+        let socket = match connect(port, &mut child) {
+            Ok(socket) => socket,
+            Err(()) => {
+                stop_child(&mut child);
+                remove_forward(serial, port);
+                thread::sleep(Duration::from_millis(150));
+                return Err(failure(&log.lock().unwrap(), link, saver)
+                    .unwrap_or_else(|| StreamError::new(StreamProblem::Unknown,
+                        "El servidor de scrcpy no respondió en el teléfono.")));
+            }
+        };
+
+        Ok(Self { child, socket, port, serial: serial.to_owned(), log })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn microphone(serial: &str, link: Link) -> Result<Self, StreamError> {
+        let mut transport = Self::open(serial, link, "/data/local/tmp/ixtli-audio.jar", true, false, |version, scid| {
+            vec![
+                version.into(), format!("scid={scid:08x}"),
+                "video=false".into(), "audio=true".into(), "audio_source=mic".into(),
+                "audio_codec=raw".into(), "control=false".into(), "cleanup=false".into(),
+                "tunnel_forward=true".into(), "send_dummy_byte=true".into(),
+                "send_device_meta=false".into(), "send_frame_meta=false".into(),
+                "send_codec_meta=true".into(),
+            ]
+        })?;
+        let mut codec = [0; 4];
+        let result = transport.socket.set_read_timeout(Some(Duration::from_secs(5)))
+            .and_then(|()| transport.socket.read_exact(&mut codec));
+        if result.is_err() || codec != *b"\0raw" {
+            return Err(StreamError::new(StreamProblem::Unknown,
+                "Android no pudo iniciar el micrófono. Revisa que tenga permitido el acceso."));
+        }
+        let _ = transport.socket.set_read_timeout(None);
+        Ok(transport)
+    }
+}
+
+impl Drop for Transport {
+    fn drop(&mut self) {
+        let _ = self.socket.shutdown(Shutdown::Both);
+        stop_child(&mut self.child);
         remove_forward(&self.serial, self.port);
     }
 }
@@ -445,6 +486,9 @@ impl Direct {
 /// Un número de sesión para el nombre del túnel (`scrcpy_<scid>`), distinto
 /// en cada sesión y entre dos Ixtli. El servidor solo acepta 31 bits.
 fn new_scid() -> u32 {
+    if let Ok(random) = getrandom::u32() {
+        return random & 0x7fff_ffff;
+    }
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .map(|at| at.subsec_nanos() ^ at.as_secs() as u32)
@@ -464,7 +508,7 @@ fn connect(port: u16, server: &mut Child) -> Result<TcpStream, ()> {
         if let Ok(mut socket) = TcpStream::connect(("127.0.0.1", port)) {
             let _ = socket.set_read_timeout(Some(Duration::from_secs(2)));
             let mut byte = [0u8; 1];
-            if matches!(socket.read(&mut byte), Ok(1)) {
+            if matches!(socket.read(&mut byte), Ok(1)) && byte == [0] {
                 let _ = socket.set_read_timeout(None);
                 let _ = socket.set_nodelay(true);
                 return Ok(socket);
@@ -477,7 +521,9 @@ fn connect(port: u16, server: &mut Child) -> Result<TcpStream, ()> {
 
 /// ffmpeg lee H.264 por su entrada y escribe yuv4mpeg por su salida. Con un
 /// solo hilo de decodificación no junta cuadros (cada hilo más los retrasa).
-fn spawn_decoder(log: &Arc<Mutex<Log>>, output: &Output, _options: &Options) -> Result<Child, String> {
+fn spawn_decoder(
+    log: &Arc<Mutex<Log>>, output: &Output, _options: &Options, _capture: &Capture,
+) -> Result<Child, String> {
     let mut command = crate::plat::command("ffmpeg".as_ref());
     command.args(["-hide_banner", "-loglevel", "error"]);
     // En Windows, nobuffer descarta el primer cuadro clave durante la detección
@@ -492,7 +538,7 @@ fn spawn_decoder(log: &Arc<Mutex<Log>>, output: &Output, _options: &Options) -> 
         #[cfg(target_os = "linux")]
         Output::Relay => command.args(["-pix_fmt", "yuv420p", "-f", "yuv4mpegpipe"]),
         #[cfg(windows)]
-        Output::Camera(_) => command.args(crate::plat::windows_camera::decoder_args(_options)),
+        Output::Camera(_) => command.args(crate::plat::windows_camera::decoder_args(_options, _capture.fps)),
     };
     command
         .arg("pipe:1")

@@ -1,7 +1,7 @@
 # Ixtli para Windows 10
 
 Ixtli publica el video del Android como una cámara DirectShow llamada **Ixtli**
-en Windows 10 x64 (720p o 1080p). Esta versión todavía no incluye micrófono virtual.
+en Windows 10 x64 (720p o 1080p). El micrófono virtual usa VB-CABLE.
 
 1. Ejecuta `ixtli-<versión>-windows-x64-setup.exe`. Instala Ixtli, registra la
    cámara y agrega un acceso directo al menú Inicio. Necesita permisos de
@@ -29,15 +29,34 @@ para sostenerlo en vertical, o la miniatura que indique hacia qué lado apunta
 su borde superior. Ixtli compensa el giro según la lente seleccionada. **Completa**
 conserva la imagen entera y **Rellenar** recorta los bordes para ocupar el cuadro.
 La vista previa muestra el mismo encuadre que recibe la cámara virtual.
-Puedes cambiar el giro y el encuadre con la cámara encendida. La captura se
-actualiza mientras la cámara virtual conserva el mismo formato.
+**Auto** sigue el sensor de orientación cuando está disponible. Si Android
+expone varios lentes, el selector **Lente** aparece debajo de **Cámara**.
+Puedes cambiar el lado, el lente y el encuadre con la cámara encendida.
+La captura se actualiza mientras la cámara virtual conserva el mismo formato.
 
 Con la cámara apagada puedes cambiar **Calidad** y **Formato de salida**.
 **16:9** es el formato predeterminado. También puedes elegir **4:3** o **9:16**.
-En **Ajustes avanzados** puedes usar **Ángulo** y **Espejo**. El modo ahorro usa
-720p y 2 Mb/s, reduce el video de salida a unos 15 fps en Windows y reintenta
-abrir la cámara si la transmisión se interrumpe. Si cambias la calidad o los fps con Meet
-abierto, vuelve a seleccionar la cámara para que negocie el formato nuevo.
+En **Ajustes avanzados** puedes usar **Ángulo** y **Espejo**. El modo ahorro
+busca una resolución de captura cercana a 480p y un perfil de 15 o 24 fps
+que admita el teléfono. Usa 2 Mb/s y conserva el tamaño de salida elegido.
+En Windows limita el video de salida a unos 15 fps y reintenta abrir la
+cámara si la transmisión se interrumpe. Si cambias el formato, la calidad o
+los fps con Meet abierto, vuelve a seleccionar la cámara para que negocie
+el formato nuevo.
+
+## Micrófono y pausa automática
+
+1. Instala [VB-CABLE](https://vb-audio.com/Cable/) y habilita sus dos dispositivos
+   en la configuración de sonido de Windows.
+2. Activa **Usar el micrófono del celular**. Si Ixtli está apagado, pulsa **Encender**.
+3. Cuando Ixtli muestre **Micrófono activo**, elige **CABLE Output** como micrófono
+   de tu videollamada. El audio del celular se envía a **CABLE Input**.
+
+Con **Pausa automática** activada, Ixtli apaga la cámara del celular después
+de diez segundos sin vista previa ni una aplicación leyendo video. Se reanuda
+al abrir la cámara **Ixtli** en la videollamada o activar **Mostrar vista previa**.
+El micrófono sigue funcionando durante la pausa. Para usarla con una instalación
+anterior, actualiza también el filtro DirectShow con el instalador o el ZIP.
 
 En la tarjeta **Teléfono**, abre **Ayuda con permisos** para consultar los
 pasos de USB, autorización del equipo, acceso a la cámara en Android y
@@ -59,6 +78,10 @@ Para vincular por WiFi, abre **Vincular con QR** en Ixtli y escanea desde
 código QR** en Android. Los dos equipos deben estar en la misma red. Si Ixtli
 pide una dirección al terminar de vincular, usa la **Dirección IP y puerto** de
 la pantalla principal de Depuración inalámbrica.
+
+También puedes elegir **Vincular dispositivo con código de vinculación** en
+Android e introducir en Ixtli la dirección y el código de seis dígitos que
+muestra esa pantalla.
 
 La configuración de vinculación se guarda en `%APPDATA%\ixtli`.
 

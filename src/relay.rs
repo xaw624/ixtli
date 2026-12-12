@@ -206,6 +206,7 @@ struct Shared {
     /// Giro (en grados, sentido del reloj) y espejo para los cuadros del
     /// motor propio. Los de scrcpy ya llegan girados.
     turn: Mutex<(u16, bool)>,
+    fill: AtomicBool,
     /// Qué mandar mientras no llega video (`Filler` como número).
     filler: AtomicU8,
     closed: AtomicBool,
@@ -232,6 +233,7 @@ impl Relay {
         let shared = Arc::new(Shared {
             size: Mutex::new(None),
             turn: Mutex::new((0, false)),
+            fill: AtomicBool::new(false),
             filler: AtomicU8::new(Filler::Black as u8),
             closed: AtomicBool::new(false),
         });
@@ -252,6 +254,10 @@ impl Relay {
     /// cuadro, sin cortar la imagen.
     pub fn set_turn(&self, degrees: u16, mirror: bool) {
         *self.shared.turn.lock().unwrap() = (degrees % 360, mirror);
+    }
+
+    pub fn set_fill(&self, fill: bool) {
+        self.shared.fill.store(fill, Ordering::Relaxed);
     }
 
     /// Qué muestra «Ixtli» mientras no llega video del teléfono.
@@ -317,12 +323,16 @@ fn run(shared: &Shared, public: &VirtualCam, internal: &VirtualCam) {
         }
 
         let mut wrote = false;
+        let fill = shared.fill.load(Ordering::Relaxed);
         // Del motor propio: se gira aquí y se acomoda igual que lo de scrcpy.
         let wait = if input.is_none() { Duration::from_millis(20) } else { Duration::ZERO };
         if let Some((width, height)) = take_direct(wait, &mut direct) {
             if direct.len() >= width * height * 3 / 2 {
                 let (degrees, mirror) = *shared.turn.lock().unwrap();
-                fit_turned(&direct, width, height, (degrees, mirror), &mut frame, out.width, out.height, &mut turned);
+                fit_turned(
+                    &direct, (width, height), (degrees, mirror), &mut frame,
+                    (out.width, out.height), &mut turned, fill,
+                );
                 if out.write(&frame).is_err() {
                     output = None;
                     thread::sleep(Duration::from_millis(500));
@@ -339,7 +349,7 @@ fn run(shared: &Shared, public: &VirtualCam, internal: &VirtualCam) {
             match inp.next() {
                 Some(true) => {
                     let (width, height) = inp.size;
-                    fit(&inp.raw, width, height, &mut frame, out.width, out.height);
+                    fit(&inp.raw, (width, height), &mut frame, (out.width, out.height), fill);
                     if out.write(&frame).is_err() {
                         output = None;
                         thread::sleep(Duration::from_millis(500));
@@ -545,41 +555,37 @@ fn pause_image(frame: &mut [u8], width: usize, height: usize) {
 /// girarla. Primero la escala al tamaño final sin girar (en `scratch`) y luego
 /// gira solo esa imagen chica: girar el cuadro completo del sensor costaba el
 /// triple.
-#[allow(clippy::too_many_arguments)]
 fn fit_turned(
     src: &[u8],
-    sw: usize,
-    sh: usize,
+    (sw, sh): (usize, usize),
     (degrees, mirror): (u16, bool),
     dst: &mut [u8],
-    dw: usize,
-    dh: usize,
+    (dw, dh): (usize, usize),
     scratch: &mut Vec<u8>,
+    fill: bool,
 ) {
     let quarters = (degrees / 90) % 4;
     if quarters == 0 && !mirror {
-        fit(src, sw, sh, dst, dw, dh);
+        fit(src, (sw, sh), dst, (dw, dh), fill);
         return;
     }
     // Tamaño de la imagen ya girada, y el rectángulo que ocupa en el destino.
     let (tw, th) = if quarters % 2 == 1 { (sh, sw) } else { (sw, sh) };
-    let (rw, rh, x0, y0) = placement(tw, th, dw, dh);
+    let (x0, y0, rw, rh) = if fill { (0, 0, dw, dh) } else { placement(tw, th, dw, dh) };
     // El mismo rectángulo antes de girar.
     let (uw, uh) = if quarters % 2 == 1 { (rh, rw) } else { (rw, rh) };
-    black(dst, dw, dh);
+    if !fill {
+        black(dst, dw, dh);
+    }
     if uw == 0 || uh == 0 {
         return;
     }
     scratch.resize(uw * uh * 3 / 2, 0);
-    let (src_y, src_rest) = src.split_at(sw * sh);
-    let (src_u, src_v) = src_rest.split_at((sw / 2) * (sh / 2));
-    let (small_y, small_rest) = scratch.split_at_mut(uw * uh);
-    let (small_u, small_v) = small_rest.split_at_mut((uw / 2) * (uh / 2));
-    scale_plane(src_y, sw, sh, small_y, uw, (0, 0, uw, uh));
-    let chroma = (sw / 2) * (sh / 2);
-    scale_plane(&src_u[..chroma], sw / 2, sh / 2, small_u, uw / 2, (0, 0, uw / 2, uh / 2));
-    scale_plane(&src_v[..chroma], sw / 2, sh / 2, small_v, uw / 2, (0, 0, uw / 2, uh / 2));
+    let source = if fill { placement(uw, uh, sw, sh) } else { (0, 0, sw, sh) };
+    scale_frame(src, (sw, sh), source, scratch, (uw, uh), (0, 0, uw, uh));
 
+    let (small_y, small_rest) = scratch.split_at(uw * uh);
+    let (small_u, small_v) = small_rest.split_at((uw / 2) * (uh / 2));
     let (dst_y, dst_rest) = dst.split_at_mut(dw * dh);
     let (dst_u, dst_v) = dst_rest.split_at_mut((dw / 2) * (dh / 2));
     orient_plane(small_y, uw, uh, dst_y, dw, (x0, y0), quarters, mirror);
@@ -629,43 +635,56 @@ fn orient_plane(
     }
 }
 
-/// Acomoda un cuadro YU12 de `sw`x`sh` dentro de otro de `dw`x`dh`, sin
-/// deformarlo: lo escala hasta tocar los bordes y rellena con negro lo que
-/// sobra (franjas arriba y abajo, o a los lados).
-fn fit(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize) {
+/// Acomoda un cuadro YU12 sin deformarlo, con franjas negras o recorte centrado.
+fn fit(src: &[u8], (sw, sh): (usize, usize), dst: &mut [u8], (dw, dh): (usize, usize), fill: bool) {
     if (sw, sh) == (dw, dh) {
         dst.copy_from_slice(&src[..dst.len()]);
         return;
     }
-    let (rw, rh, x0, y0) = placement(sw, sh, dw, dh);
-    black(dst, dw, dh);
+    let (source, target) = if fill {
+        (placement(dw, dh, sw, sh), (0, 0, dw, dh))
+    } else {
+        black(dst, dw, dh);
+        ((0, 0, sw, sh), placement(sw, sh, dw, dh))
+    };
 
+    scale_frame(src, (sw, sh), source, dst, (dw, dh), target);
+}
+
+fn scale_frame(
+    src: &[u8], (sw, sh): (usize, usize), source: Region,
+    dst: &mut [u8], (dw, dh): (usize, usize), target: Region,
+) {
     let (src_y, src_rest) = src.split_at(sw * sh);
     let (src_u, src_v) = src_rest.split_at((sw / 2) * (sh / 2));
     let (dst_y, dst_rest) = dst.split_at_mut(dw * dh);
     let (dst_u, dst_v) = dst_rest.split_at_mut((dw / 2) * (dh / 2));
-    scale_plane(src_y, sw, sh, dst_y, dw, (x0, y0, rw, rh));
-    let half = (x0 / 2, y0 / 2, rw / 2, rh / 2);
-    scale_plane(&src_u[..(sw / 2) * (sh / 2)], sw / 2, sh / 2, dst_u, dw / 2, half);
-    scale_plane(&src_v[..(sw / 2) * (sh / 2)], sw / 2, sh / 2, dst_v, dw / 2, half);
+    scale_plane(src_y, sw, source, dst_y, dw, target);
+    let half = |(x, y, w, h): Region| (x / 2, y / 2, w / 2, h / 2);
+    scale_plane(src_u, sw / 2, half(source), dst_u, dw / 2, half(target));
+    scale_plane(src_v, sw / 2, half(source), dst_v, dw / 2, half(target));
 }
+
+/// Esquina superior izquierda, ancho y alto.
+type Region = (usize, usize, usize, usize);
 
 /// Dónde va una imagen de `sw`x`sh` dentro de una de `dw`x`dh` sin
 /// deformarla: su tamaño y su esquina, con medidas pares por el color a la
 /// mitad.
-fn placement(sw: usize, sh: usize, dw: usize, dh: usize) -> (usize, usize, usize, usize) {
+fn placement(sw: usize, sh: usize, dw: usize, dh: usize) -> Region {
     let (rw, rh) = if sw * dh > dw * sh {
         (dw, (sh * dw / sw) & !1)
     } else {
         ((sw * dh / sh) & !1, dh)
     };
-    (rw, rh, ((dw - rw) / 2) & !1, ((dh - rh) / 2) & !1)
+    (((dw - rw) / 2) & !1, ((dh - rh) / 2) & !1, rw, rh)
 }
 
-/// Escala un plano con interpolación bilineal (en punto fijo) dentro del
-/// rectángulo `(x0, y0, rw, rh)` de un plano de ancho `dw`.
-fn scale_plane(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, rect: (usize, usize, usize, usize)) {
-    let (x0, y0, rw, rh) = rect;
+/// Escala una región de un plano a otra con interpolación bilineal (punto fijo).
+fn scale_plane(
+    src: &[u8], src_stride: usize, (sx, sy, sw, sh): Region,
+    dst: &mut [u8], dst_stride: usize, (x0, y0, rw, rh): Region,
+) {
     if rw == 0 || rh == 0 || sw == 0 || sh == 0 {
         return;
     }
@@ -682,11 +701,13 @@ fn scale_plane(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, rect
         let top = (pos >> 8).min(sh - 1);
         let bottom = (top + 1).min(sh - 1);
         let fy = (pos & 255) as u32;
-        let (row_a, row_b) = (&src[top * sw..top * sw + sw], &src[bottom * sw..bottom * sw + sw]);
-        let out = &mut dst[(y0 + y) * dw + x0..(y0 + y) * dw + x0 + rw];
+        let row_a = (sy + top) * src_stride + sx;
+        let row_b = (sy + bottom) * src_stride + sx;
+        let out = (y0 + y) * dst_stride + x0;
+        let out = &mut dst[out..out + rw];
         for (pixel, &(left, right, fx)) in out.iter_mut().zip(&columns) {
-            let upper = u32::from(row_a[left]) * (256 - fx) + u32::from(row_a[right]) * fx;
-            let lower = u32::from(row_b[left]) * (256 - fx) + u32::from(row_b[right]) * fx;
+            let upper = u32::from(src[row_a + left]) * (256 - fx) + u32::from(src[row_a + right]) * fx;
+            let lower = u32::from(src[row_b + left]) * (256 - fx) + u32::from(src[row_b + right]) * fx;
             *pixel = ((upper * (256 - fy) + lower * fy + (1 << 15)) >> 16) as u8;
         }
     }
@@ -755,7 +776,7 @@ mod tests {
         src[..1280].fill(235);
         let mut dst = vec![0; 1280 * 720 * 3 / 2];
         let mut scratch = Vec::new();
-        fit_turned(&src, 1280, 720, (90, false), &mut dst, 1280, 720, &mut scratch);
+        fit_turned(&src, (1280, 720), (90, false), &mut dst, (1280, 720), &mut scratch, false);
         let y = |x: usize, row: usize| dst[row * 1280 + x];
         // 720 de alto → 404 de ancho, desde la columna 438.
         assert_eq!(y(437, 360), BLACK_Y);
@@ -763,11 +784,11 @@ mod tests {
         assert!(y(841, 360) > 100);
         assert_eq!(y(842, 360), BLACK_Y);
         // Con espejo, la fila clara queda a la izquierda.
-        fit_turned(&src, 1280, 720, (90, true), &mut dst, 1280, 720, &mut scratch);
+        fit_turned(&src, (1280, 720), (90, true), &mut dst, (1280, 720), &mut scratch, false);
         assert!(dst[360 * 1280 + 438] > 100);
         assert_eq!(dst[360 * 1280 + 841], 0);
         // 180°: del mismo tamaño, la fila clara abajo.
-        fit_turned(&src, 1280, 720, (180, false), &mut dst, 1280, 720, &mut scratch);
+        fit_turned(&src, (1280, 720), (180, false), &mut dst, (1280, 720), &mut scratch, false);
         assert!(dst[719 * 1280 + 640] > 100);
         assert_eq!(dst[640], 0);
     }
@@ -800,7 +821,7 @@ mod tests {
     fn same_size_is_a_copy() {
         let src = solid(4, 2, 200, 90, 60);
         let mut dst = vec![0; src.len()];
-        fit(&src, 4, 2, &mut dst, 4, 2);
+        fit(&src, (4, 2), &mut dst, (4, 2), false);
         assert_eq!(dst, src);
     }
 
@@ -809,7 +830,7 @@ mod tests {
         // Teléfono vertical (720x1280) dentro de 1280x720: franjas a los lados.
         let src = solid(720, 1280, 200, 90, 60);
         let mut dst = vec![0; 1280 * 720 * 3 / 2];
-        fit(&src, 720, 1280, &mut dst, 1280, 720);
+        fit(&src, (720, 1280), &mut dst, (1280, 720), false);
         let y = |x: usize, row: usize| dst[row * 1280 + x];
         // 720 de alto → 404 de ancho, centrado desde la columna 438.
         assert_eq!(y(0, 360), BLACK_Y);
@@ -826,11 +847,32 @@ mod tests {
         // Modo ahorro (720x480, 3:2) dentro de 1280x720: 1080x720 al centro.
         let src = solid(720, 480, 120, 128, 128);
         let mut dst = vec![0; 1280 * 720 * 3 / 2];
-        fit(&src, 720, 480, &mut dst, 1280, 720);
+        fit(&src, (720, 480), &mut dst, (1280, 720), false);
         assert_eq!(dst[100 * 1280 + 99], BLACK_Y);
         assert_eq!(dst[100 * 1280 + 100], 120);
         assert_eq!(dst[100 * 1280 + 1179], 120);
         assert_eq!(dst[100 * 1280 + 1180], BLACK_Y);
+    }
+
+    #[test]
+    fn filling_crops_the_center_with_or_without_rotation() {
+        let mut src = solid(8, 4, 200, 90, 60);
+        for row in src[..32].chunks_exact_mut(8) {
+            row[..2].fill(100);
+            row[6..].fill(250);
+        }
+        for (i, color) in [90, 60].into_iter().enumerate() {
+            for row in src[32 + i * 8..40 + i * 8].chunks_exact_mut(4) {
+                row[0] = 0;
+                row[1..3].fill(color);
+                row[3] = 0;
+            }
+        }
+        let mut dst = vec![0; 24];
+        fit(&src, (8, 4), &mut dst, (4, 4), true);
+        assert_eq!(dst, solid(4, 4, 200, 90, 60));
+        fit_turned(&src, (8, 4), (90, true), &mut dst, (4, 4), &mut Vec::new(), true);
+        assert_eq!(dst, solid(4, 4, 200, 90, 60));
     }
 
     #[test]
@@ -839,7 +881,7 @@ mod tests {
         let width = 8;
         let src: Vec<u8> = (0..width * 2).map(|i| ((i % width) * 30) as u8).collect();
         let mut dst = vec![0; 16 * 4];
-        scale_plane(&src, width, 2, &mut dst, 16, (0, 0, 16, 4));
+        scale_plane(&src, width, (0, 0, width, 2), &mut dst, 16, (0, 0, 16, 4));
         let row = &dst[16..32];
         assert!(row.windows(2).all(|pair| pair[0] <= pair[1]));
         assert_eq!(row[0], 0);

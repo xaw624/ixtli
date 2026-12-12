@@ -1,0 +1,118 @@
+diff --git a/src/softcam/softcam.cpp b/src/softcam/softcam.cpp
+index 236dfbb..faebd18 100644
+--- a/src/softcam/softcam.cpp
++++ b/src/softcam/softcam.cpp
+@@ -181,3 +181,8 @@ extern "C" bool     scIsConnected(scCamera camera)
+ {
+     return softcam::sender::IsConnected(camera);
+ }
++
++extern "C" bool     scHasActiveReader(scCamera camera)
++{
++    return softcam::sender::HasActiveReader(camera);
++}
+diff --git a/src/softcam/softcam.def b/src/softcam/softcam.def
+index 74f533e..3203a7b 100644
+--- a/src/softcam/softcam.def
++++ b/src/softcam/softcam.def
+@@ -9,3 +9,4 @@ EXPORTS
+             scSendFrame
+             scWaitForConnection
+             scIsConnected
++            scHasActiveReader
+diff --git a/src/softcamcore/FrameBuffer.cpp b/src/softcamcore/FrameBuffer.cpp
+index e50c323..37185bc 100644
+--- a/src/softcamcore/FrameBuffer.cpp
++++ b/src/softcamcore/FrameBuffer.cpp
+@@ -7,8 +7,8 @@
+ namespace softcam {
+
+
+-const char NamedMutexName[] = "Ixtli/Camera/NamedMutex/v1";
+-const char SharedMemoryName[] = "Ixtli/Camera/SharedMemory/v1";
++const char NamedMutexName[] = "Ixtli/Camera/NamedMutex/v2";
++const char SharedMemoryName[] = "Ixtli/Camera/SharedMemory/v2";
+
+
+ struct FrameBuffer::Header
+@@ -22,6 +22,7 @@ struct FrameBuffer::Header
+     uint8_t     m_watchdog_heartbeat;
+     uint8_t     m_unused_field;
+     uint64_t    m_frame_counter;
++    uint64_t    m_last_reader;
+
+     uint8_t*    imageData();
+ };
+@@ -64,6 +65,7 @@ FrameBuffer FrameBuffer::create(
+         frame->m_is_active = 1;
+         frame->m_connected = 0;
+         frame->m_frame_counter = 0;
++        frame->m_last_reader = 0;
+
+         auto mutex = fb.m_mutex;
+         fb.m_watchdog = Watchdog::createHeartbeat(
+@@ -173,6 +175,13 @@ bool FrameBuffer::connected() const
+     return m_shmem && header()->m_connected;
+ }
+
++bool FrameBuffer::hasActiveReader() const
++{
++    std::lock_guard<NamedMutex> lock(m_mutex);
++    // FillBuffer arrives at least twice a second even while the sender is paused.
++    return m_shmem && header()->m_last_reader && GetTickCount64() - header()->m_last_reader < 1500;
++}
++
+ void FrameBuffer::deactivate()
+ {
+     if (!m_shmem) return;
+@@ -221,6 +230,10 @@ void FrameBuffer::transferToDIB(void* image_bits, uint64_t* out_frame_counter)
+ bool FrameBuffer::waitForNewFrame(uint64_t frame_counter, float time_out)
+ {
+     if (!m_shmem) return false;
++    {
++        std::lock_guard<NamedMutex> lock(m_mutex);
++        header()->m_last_reader = GetTickCount64();
++    }
+     Timer timer;
+     while (active() && m_watchdog.alive())
+     {
+diff --git a/src/softcamcore/FrameBuffer.h b/src/softcamcore/FrameBuffer.h
+index 8f7ebef..c474127 100644
+--- a/src/softcamcore/FrameBuffer.h
++++ b/src/softcamcore/FrameBuffer.h
+@@ -34,6 +34,7 @@ class FrameBuffer
+     uint64_t        frameCounter() const;
+     bool            active() const;
+     bool            connected() const;
++    bool            hasActiveReader() const;
+
+     void            deactivate();
+     void            write(const void* image_bits);
+diff --git a/src/softcamcore/SenderAPI.cpp b/src/softcamcore/SenderAPI.cpp
+index 2599b28..778963c 100644
+--- a/src/softcamcore/SenderAPI.cpp
++++ b/src/softcamcore/SenderAPI.cpp
+@@ -121,5 +121,11 @@ bool            IsConnected(CameraHandle camera)
+     return false;
+ }
+
++bool            HasActiveReader(CameraHandle camera)
++{
++    Camera* target = static_cast<Camera*>(camera);
++    return target && s_camera.load() == target && target->m_frame_buffer.hasActiveReader();
++}
++
+ } //namespace sender
+ } //namespace softcam
+diff --git a/src/softcamcore/SenderAPI.h b/src/softcamcore/SenderAPI.h
+index 51484a7..a3af72b 100644
+--- a/src/softcamcore/SenderAPI.h
++++ b/src/softcamcore/SenderAPI.h
+@@ -11,6 +11,7 @@ void            DeleteCamera(CameraHandle camera);
+ void            SendFrame(CameraHandle camera, const void* image_bits);
+ bool            WaitForConnection(CameraHandle camera, float timeout = 0.0f);
+ bool            IsConnected(CameraHandle camera);
++bool            HasActiveReader(CameraHandle camera);
+
+ } //namespace sender
+ } //namespace softcam

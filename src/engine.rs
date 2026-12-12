@@ -7,7 +7,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use crate::audio;
-use crate::config::{self, Capture, Motor, Options, Quality, Remembered, Rotation};
+use crate::config::{self, Aspect, Capture, Motor, Options, Remembered, Rotation, PAUSE_AFTER};
 use crate::direct::{self, Direct};
 use crate::measure::{self, Battery};
 use crate::pairing::{self, Pairing, Progress};
@@ -30,11 +30,6 @@ const USERS_EVERY: Duration = Duration::from_secs(10);
 /// reanudarla pronto.
 const USERS_EVERY_UNWATCHED: Duration = Duration::from_secs(2);
 const USERS_EVERY_PAUSED: Duration = Duration::from_millis(700);
-
-/// Pausa automática (motor propio): sin nadie que vea la cámara durante este
-/// tiempo, se apaga la cámara del teléfono. Con margen para que la
-/// videollamada que cierra y abre la cámara al cambiar algo no la pause.
-const PAUSE_AFTER: Duration = Duration::from_secs(10);
 
 /// Cada cuánto se pregunta al teléfono su posición (giro automático) mientras
 /// alguien ve la cámara: una videollamada o la vista previa. Cada pregunta
@@ -71,12 +66,12 @@ fn relay_filler(filler: Filler) {
     }
 }
 
-/// Deja el puente escribiendo en «Ixtli» con el tamaño de `quality`.
-fn relay_to(public: &VirtualCam, internal: &VirtualCam, quality: Quality) {
+/// Deja el puente escribiendo en «Ixtli» con el tamaño y encuadre elegidos.
+fn relay_to(public: &VirtualCam, internal: &VirtualCam, options: &Options) {
     let mut relay = RELAY.lock().unwrap();
-    relay
-        .get_or_insert_with(|| Relay::start(public.clone(), internal.clone()))
-        .set_size(Some(quality.frame()));
+    let relay = relay.get_or_insert_with(|| Relay::start(public.clone(), internal.clone()));
+    relay.set_fill(options.fill_frame);
+    relay.set_size(Some(options.output_size()));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -546,6 +541,9 @@ fn work(inbox: Receiver<Order>, shared: Arc<Mutex<Snapshot>>) {
                     running.degrees = options.rotation.degrees(options.facing, quarters);
                     running.options = options;
                     running.last_turn_check = Instant::now();
+                    if let Some(relay) = RELAY.lock().unwrap().as_ref() {
+                        relay.set_fill(options.fill_frame);
+                    }
                     if running.session.is_own() {
                         relay_turn(running.degrees, options.mirror);
                     }
@@ -939,11 +937,13 @@ enum Change {
     Reopen,
 }
 
-/// Pasar de `old` a `new`: la vista previa y la pausa automática nunca
-/// reabren. Con el motor propio (`own`), el giro y el espejo cambian en el
+/// Pasar de `old` a `new`: la vista previa, el encuadre y la pausa automática
+/// nunca reabren. Con el motor propio (`own`), el giro y el espejo cambian en el
 /// puente y el ángulo reinicia solo el video; lo demás reabre.
 fn change(old: &Options, new: &Options, own: bool) -> Change {
-    let same = |options: &Options| Options { preview: new.preview, auto_pause: new.auto_pause, ..*options } == *new;
+    let same = |options: &Options| Options {
+        preview: new.preview, auto_pause: new.auto_pause, fill_frame: new.fill_frame, ..*options
+    } == *new;
     if same(old) {
         return Change::Keep;
     }
@@ -1014,6 +1014,9 @@ fn open(options: &Options, serial: &str, link: Link, mic_ready: bool) -> Result<
         // «Ixtli» con tamaño fijo. Sin ella (módulo viejo), scrcpy escribe
         // directo en «Ixtli».
         let internal = sys::internal_cam();
+        if internal.is_none() && (options.aspect != Aspect::Wide || options.fill_frame) {
+            return Err("Actualiza v4l2loopback para usar otro formato de salida o encuadre.".into());
+        }
         let sink = internal.clone().unwrap_or_else(|| cam.clone());
         // Otro programa (u otro Ixtli) ya manda video: no se le estorba.
         let relay_here = RELAY.lock().unwrap().is_some();
@@ -1024,7 +1027,7 @@ fn open(options: &Options, serial: &str, link: Link, mic_ready: bool) -> Result<
             ));
         }
         if let Some(internal) = &internal {
-            relay_to(&cam, internal, options.quality);
+            relay_to(&cam, internal, options);
         }
         if options.mic && !mic_ready {
             audio::create()?;
@@ -1099,6 +1102,7 @@ fn end(session: &mut Option<Running>, keep_mic: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Quality;
 
     #[test]
     fn what_needs_reopening() {
@@ -1108,9 +1112,15 @@ mod tests {
         let turned = Options { rotation: Rotation::Fixed(90), mirror: true, ..old };
         let quality = Options { quality: Quality::FullHd, ..old };
         let angle = Options { angle: 10, ..old };
+        let fill = Options { fill_frame: true, ..old };
+        let aspect = Options { aspect: Aspect::Portrait, ..old };
         // La vista previa y la pausa automática nunca reabren.
         assert_eq!(change(&old, &preview, false), Keep);
         assert_eq!(change(&old, &preview, true), Keep);
+        assert_eq!(change(&old, &fill, false), Keep);
+        assert_eq!(change(&old, &fill, true), Keep);
+        assert_eq!(change(&old, &aspect, false), Reopen);
+        assert_eq!(change(&old, &aspect, true), Reopen);
         // El giro y el espejo, solo con el motor propio.
         assert_eq!(change(&old, &turned, false), Reopen);
         assert_eq!(change(&old, &turned, true), Keep);

@@ -4,6 +4,9 @@ Use your Android phone as a **webcam and microphone** on Linux, with one click.
 
 [Español](README.md)
 
+[Ixtli for Windows 10 x64](docs/windows.md) supports the virtual camera, Wi-Fi pairing,
+and microphone forwarding through VB-CABLE.
+
 *Ixtli* means "face" or "eye" in Nahuatl.
 
 Ixtli does not reinvent anything: it automates [scrcpy](https://github.com/Genymobile/scrcpy),
@@ -13,13 +16,13 @@ microphone you can pick in Meet, Zoom, Teams, OBS or any other program.
 
 - No app to install on the phone.
 - Front or back camera, in 720p or 1080p.
+- 16:9, 4:3 or 9:16 output, with the entire image visible or cropped to fill the frame.
 - Power saving mode (about 480p at 15 frames per second) to use less battery.
 - The phone's battery level in the window, with a warning below 20 %.
 - Pick another lens (for example the ultra-wide), if the phone allows it.
 - The phone screen turns off by itself while the camera is on, to save battery.
   Unlocking the phone turns it back on.
-- Image rotation: automatic (follows the phone), quarter turns, a custom angle and a
-  mirror effect.
+- Rotate by phone position or use the sensor, with a custom angle and a mirror effect.
 - Preview inside the window, which can be detached into its own window.
 - The phone's microphone as a virtual microphone.
 - USB cable or WiFi, even with no cable at all (pairing with a QR code).
@@ -197,9 +200,20 @@ ixtli --help
 
 Turning off or closing Ixtli closes `scrcpy` and removes the virtual microphone.
 
+## Updates on Linux
+
+Ixtli checks GitHub Releases on startup and every six hours. You can also check
+manually in **Actualizaciones**. Download an available release and click
+**Instalar** with the camera off. Ixtli verifies the file size and SHA-256 first.
+
+Ixtli requests authorization through `pkexec` and uses APT to update the
+`.deb` package. Install `pkexec` if you skipped recommended packages. The
+portable Linux x86-64 binary is replaced in place if you can write to its directory.
+Close and reopen Ixtli to run the new version.
+
 ## Limitations
 
-- Linux only.
+- The virtual microphone on Windows requires VB-CABLE.
 - Over WiFi the image depends on the network: if it stutters, use 720p or the cable.
 - If you built from source, the virtual camera is lost when the computer restarts;
   Ixtli loads it again when needed. The `.deb` package loads it at boot.

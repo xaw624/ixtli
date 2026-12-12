@@ -3,24 +3,24 @@ use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use iced::widget::{button, column, container, horizontal_space, image, row, scrollable, slider, stack, text, text_input, toggler, Space};
-use iced::{Alignment, ContentFit, Element, Length, Size, Subscription, Task};
+use iced::widget::{column, horizontal_space, image, row, slider, text, text_input, toggler};
+use iced::{Alignment, Element, Length, Size, Subscription, Task};
 
 use super::windows_camera::{Event as VideoEvent, Video, PREVIEW_EVERY};
+use super::windows_audio::DRIVER_URL;
 use super::windows_diagnostics::{Diagnostic, Issue};
 use super::windows_update::{self, Check, Donation, Installer};
 use crate::config::{self, Aspect, Facing, Options, Quality, Remembered, Rotation};
 use crate::interface::{
-    self, form_button, small_button, Power, AMBER, BOLD, GRAY, JADE, MUTED, RED,
+    self, form_button, small_button, Power, AMBER, BOLD, DESKTOP_LAYOUT, GRAY, JADE, MUTED,
+    RED, WINDOW_WIDTH,
 };
 use crate::pairing::{self, Pairing, Progress};
-use crate::sys::{self, Link, Phone};
+use crate::sys::{self, Link, Phone, PhoneCamera};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-const WINDOW_WIDTH: f32 = 1080.0;
-const DESKTOP_LAYOUT: f32 = 820.0;
 
 type Handle = *mut std::ffi::c_void;
 
@@ -80,6 +80,7 @@ pub fn command(bin: &OsStr) -> Command {
     let program = match bin.to_str() {
         Some("adb") => Some("adb.exe"),
         Some("ffmpeg") => Some("ffmpeg.exe"),
+        Some("scrcpy") => Some("scrcpy.exe"),
         _ => None,
     };
     let mut command = if let Some(name) = program {
@@ -214,20 +215,27 @@ fn background<T: Send + 'static>(
 struct App {
     status: Option<Result<Phone, Diagnostic>>,
     probing: bool,
+    camera_list: Option<(String, Vec<PhoneCamera>)>,
+    camera_scan: Option<(String, Instant)>,
     pairing: Option<Pairing>,
     pairing_busy: bool,
     progress: Option<Progress>,
     qr: Option<image::Handle>,
     address: String,
+    pair_address: String,
+    pair_code: String,
     remembered: Option<Remembered>,
     reconnecting: bool,
     reconnect_error: Option<String>,
     video: Option<Video>,
     phase: Phase,
     options: Options,
+    angle_draft: i16,
     picture: Option<image::Handle>,
     help: Help,
     notice_unavailable: bool,
+    pause_unavailable: bool,
+    microphone: Option<Result<(), String>>,
     advanced: bool,
     window_width: f32,
     update: UpdateState,
@@ -256,6 +264,7 @@ enum Phase {
     Recovering,
     Reframing,
     Live,
+    Paused,
     Stopping,
     Failed(Diagnostic),
 }
@@ -310,23 +319,32 @@ enum Message {
     Tick,
     Frame,
     Detected(Result<Phone, Diagnostic>),
+    Cameras(String, Option<Vec<PhoneCamera>>),
     CheckConnection,
     StartPairing,
     Cancel,
     PairStep(Option<(Pairing, Progress)>),
+    PairAddress(String),
+    PairCode(String),
+    PairManually,
     Address(String),
     ConnectAddress,
     Reconnect,
     Reconnected(Result<(), String>),
     PickFacing(Facing),
+    PickLens(Option<u16>),
     PickQuality(Quality),
     PickAspect(Aspect),
-    PickRotation(u16),
+    PickRotation(Rotation),
     SetFill(bool),
     ToggleAdvanced,
     SetMirror(bool),
     SetAngle(i16),
+    ApplyAngle,
     SetSaver(bool),
+    SetAutoPause(bool),
+    SetMic(bool),
+    OpenAudioDriver,
     ShowPreview(bool),
     ShowHelp(Topic),
     HideHelp,
@@ -351,23 +369,31 @@ impl std::fmt::Debug for Message {
 
 impl App {
     fn new(pending_installer: Arc<Mutex<Option<Installer>>>) -> Self {
+        let options = config::load();
         Self {
             status: None,
             probing: false,
+            camera_list: None,
+            camera_scan: None,
             pairing: None,
             pairing_busy: false,
             progress: None,
             qr: None,
             address: String::new(),
+            pair_address: String::new(),
+            pair_code: String::new(),
             remembered: config::load_phone(),
             reconnecting: false,
             reconnect_error: None,
             video: None,
             phase: Phase::Off,
-            options: config::load(),
+            angle_draft: options.angle,
+            options,
             picture: None,
             help: Help::default(),
             notice_unavailable: false,
+            pause_unavailable: false,
+            microphone: None,
             advanced: false,
             window_width: WINDOW_WIDTH,
             update: UpdateState::default(),
@@ -381,7 +407,7 @@ impl App {
     fn subscription(&self) -> Subscription<Message> {
         let status = Subscription::batch([
             iced::time::every(Duration::from_secs(1)).map(|_| Message::Tick),
-            iced::time::every(Duration::from_secs(6 * 60 * 60)).map(|_| Message::CheckUpdates),
+            iced::time::every(crate::update::CHECK_EVERY).map(|_| Message::CheckUpdates),
             iced::window::resize_events().map(|(_, size)| Message::Resized(size.width)),
         ]);
         if self.video.is_some() {
@@ -411,6 +437,29 @@ impl App {
         self.probing = true;
         background(phone_status, |result| {
             Message::Detected(result.unwrap_or_else(|| Err(Diagnostic::new(Issue::AdbError))))
+        })
+    }
+
+    fn cameras(&self) -> Option<&[PhoneCamera]> {
+        let Some(Ok(Phone::Ready { serial, .. })) = &self.status else { return None };
+        let (id, cameras) = self.camera_list.as_ref()?;
+        (id == serial).then_some(cameras.as_slice())
+    }
+
+    fn probe_cameras(&mut self) -> Task<Message> {
+        let Some(Ok(Phone::Ready { serial, .. })) = &self.status else { return Task::none() };
+        if self.cameras().is_some() || self.video.is_some()
+            || self.camera_scan.as_ref().is_some_and(|(id, started)| {
+                id == serial && started.elapsed() < Duration::from_secs(30)
+            })
+        {
+            return Task::none();
+        }
+        self.camera_scan = Some((serial.clone(), Instant::now()));
+        let serial = serial.clone();
+        let requested = serial.clone();
+        background(move || sys::phone_cameras(&requested), move |cameras| {
+            Message::Cameras(serial.clone(), cameras.flatten())
         })
     }
 
@@ -500,11 +549,19 @@ impl App {
             Message::Detected(status) => {
                 self.status = Some(status);
                 self.probing = false;
+                return self.probe_cameras();
+            }
+            Message::Cameras(serial, Some(cameras)) => {
+                if matches!(&self.status, Some(Ok(Phone::Ready { serial: current, .. })) if *current == serial) {
+                    self.camera_list = Some((serial, cameras));
+                }
             }
             Message::StartPairing if !self.pairing_busy && !self.reconnecting => {
                 let pairing = Pairing::new();
                 self.qr = pairing::render_qr(&pairing.qr_text());
                 self.address.clear();
+                self.pair_address.clear();
+                self.pair_code.clear();
                 self.reconnect_error = None;
                 self.pairing = Some(pairing);
                 self.progress = Some(Progress::Waiting);
@@ -514,6 +571,20 @@ impl App {
                 self.pairing = None;
                 self.progress = None;
                 self.qr = None;
+                self.pair_code.clear();
+            }
+            Message::PairAddress(address) => self.pair_address = address,
+            Message::PairCode(code) => {
+                self.pair_code = code.chars().filter(char::is_ascii_digit).take(6).collect();
+            }
+            Message::PairManually if self.can_pair_manually() => {
+                self.pairing = Some(Pairing::with_code(
+                    self.pair_address.trim().into(), std::mem::take(&mut self.pair_code),
+                ));
+                self.qr = None;
+                self.address.clear();
+                self.progress = Some(Progress::Connecting);
+                return self.pair_step();
             }
             Message::PairStep(result) => {
                 self.pairing_busy = false;
@@ -574,27 +645,45 @@ impl App {
             }
             Message::ShowHelp(topic) => self.help = Help::Open(topic),
             Message::HideHelp => self.help = Help::Closed,
-            Message::PickFacing(facing) => self.set_video_option(|options| {
-                if options.facing != facing {
-                    let position = phone_position(options.facing, options.rotation);
-                    options.rotation = rotation_for_position(facing, position);
-                    options.facing = facing;
-                }
-            }),
+            Message::PickFacing(facing) => self.set_framing(|options| options.change_facing(facing)),
+            Message::PickLens(lens) => self.set_framing(|options| options.lens = lens),
             Message::PickQuality(quality) => {
                 self.set_video_option(|options| options.quality = quality)
             }
             Message::PickAspect(aspect) => self.set_video_option(|options| options.aspect = aspect),
-            Message::PickRotation(degrees) => {
-                self.set_framing(|options| options.rotation = rotation_for_position(options.facing, degrees));
+            Message::PickRotation(rotation) => {
+                self.set_framing(|options| options.rotation = rotation);
             }
             Message::SetFill(fill) => self.set_framing(|options| options.fill_frame = fill),
             Message::ToggleAdvanced => self.advanced = !self.advanced,
-            Message::SetMirror(mirror) => self.set_video_option(|options| options.mirror = mirror),
-            Message::SetAngle(angle) => {
-                self.set_video_option(|options| options.angle = config::clamp_angle(angle))
+            Message::SetMirror(mirror) => self.set_framing(|options| options.mirror = mirror),
+            Message::SetAngle(angle) => self.angle_draft = config::clamp_angle(angle),
+            Message::ApplyAngle => {
+                let angle = self.angle_draft;
+                self.set_framing(|options| options.angle = angle);
+                self.angle_draft = self.options.angle;
             }
             Message::SetSaver(saver) => self.set_video_option(|options| options.saver = saver),
+            Message::SetAutoPause(pause) => {
+                self.options.auto_pause = pause;
+                config::save(&self.options);
+                if let Some(video) = &self.video {
+                    video.set_auto_pause(pause);
+                }
+            }
+            Message::SetMic(mic) if !matches!(self.phase, Phase::Stopping) => {
+                self.microphone = None;
+                self.options.mic = mic;
+                config::save(&self.options);
+                if let Some(video) = &self.video {
+                    video.set_microphone(mic);
+                }
+            }
+            Message::OpenAudioDriver => {
+                if let Err(error) = windows_update::open_link(DRIVER_URL) {
+                    self.microphone = Some(Err(error));
+                }
+            }
             Message::ShowPreview(wanted) => {
                 self.options.preview = wanted;
                 config::save(&self.options);
@@ -611,6 +700,8 @@ impl App {
                     video.stop();
                 } else if let Some(Ok(Phone::Ready { serial, link, .. })) = &self.status {
                     self.notice_unavailable = false;
+                    self.pause_unavailable = false;
+                    self.microphone = None;
                     self.phase = Phase::Starting;
                     self.video = Some(Video::start(serial.clone(), *link, self.options));
                 }
@@ -637,6 +728,17 @@ impl App {
                         self.picture = None;
                     }
                 }
+                Ok(VideoEvent::Paused) if !matches!(self.phase, Phase::Stopping) => {
+                    self.phase = Phase::Paused;
+                    self.picture = None;
+                }
+                Ok(VideoEvent::Resuming) if !matches!(self.phase, Phase::Stopping) => {
+                    self.phase = Phase::Starting;
+                }
+                Ok(VideoEvent::Paused | VideoEvent::Resuming) => {}
+                Ok(VideoEvent::PauseUnavailable) => self.pause_unavailable = true,
+                Ok(VideoEvent::Microphone(result)) if self.options.mic => self.microphone = Some(result),
+                Ok(VideoEvent::Microphone(_)) => {}
                 Ok(VideoEvent::NoticeUnavailable) => self.notice_unavailable = true,
                 Ok(VideoEvent::Finished(result)) => {
                     self.finish_video(result);
@@ -659,6 +761,9 @@ impl App {
     fn finish_video(&mut self, result: Result<(), Diagnostic>) {
         self.video = None;
         self.picture = None;
+        if matches!(self.microphone, Some(Ok(()))) {
+            self.microphone = None;
+        }
         self.phase = match result {
             Ok(()) => Phase::Off,
             Err(problem) => Phase::Failed(problem),
@@ -673,7 +778,7 @@ impl App {
             small_button("Actualizaciones", Message::ToggleUpdates),
             small_button("Donar", Message::ToggleSupport),
         ].spacing(8).align_y(Alignment::Center);
-        let mut main = column![self.status_card(), self.power_button()]
+        let main = column![self.status_card(), self.power_button()]
             .push_maybe(self.update_panel.then(|| self.update_card()))
             .push_maybe(self.support_panel.then(|| self.support_card()))
             .push(self.preview_card(desktop))
@@ -689,17 +794,7 @@ impl App {
             .push(self.framing_card())
             .push(self.options_card())
             .spacing(12);
-        let body: Element<'_, Message> = if desktop {
-            row![
-                scrollable(main).width(Length::Fill).height(Length::Fill),
-                scrollable(controls).width(338).height(Length::Fill),
-            ].spacing(16).into()
-        } else {
-            main = main.push(controls);
-            scrollable(main).height(Length::Fill).into()
-        };
-        container(container(column![toolbar, body].spacing(16).padding(18)).max_width(1480).width(Length::Fill))
-            .center_x(Length::Fill).height(Length::Fill).into()
+        interface::layout(desktop, toolbar.into(), main, controls)
     }
 
     fn update_card(&self) -> Element<'_, Message> {
@@ -850,6 +945,11 @@ impl App {
                 "En vivo",
                 "En tu videollamada elige la cámara «Ixtli».".into(),
             ),
+            Phase::Paused => (
+                AMBER,
+                "En pausa",
+                "Abre la cámara «Ixtli» en una videollamada o activa la vista previa para reanudar.".into(),
+            ),
             Phase::Stopping => (
                 AMBER,
                 "Apagando…",
@@ -901,37 +1001,73 @@ impl App {
 
     fn options_card(&self) -> Element<'_, Message> {
         let idle = self.video.is_none();
+        let framing = self.can_set_framing();
         let sides = interface::segmented(
             &[(Facing::Front, "Frontal"), (Facing::Back, "Trasera")],
             self.options.facing,
             Message::PickFacing,
-            idle,
+            framing,
         );
         let quality = interface::segmented(
             &[(Quality::Hd, "720p"), (Quality::FullHd, "1080p")],
-            super::windows_camera::output_quality(&self.options),
+            self.options.quality,
             Message::PickQuality,
-            idle && !self.options.saver,
+            idle,
         );
         let mut angle = row![].spacing(8);
-        if idle {
-            angle =
-                angle.push(slider(-180..=180, self.options.angle, Message::SetAngle).width(120));
+        if framing {
+            angle = angle.push(
+                slider(-180..=180, self.angle_draft, Message::SetAngle)
+                    .on_release(Message::ApplyAngle).width(120),
+            );
         }
-        let angle = angle.push(text(format!("{}°", self.options.angle)).size(13));
+        let angle = angle.push(text(format!("{}°", self.angle_draft)).size(13));
         let mut controls = column![
             interface::option_row("Cámara", sides),
-            interface::option_row("Calidad", quality),
+        ]
+        .push_maybe(interface::lens_row(self.cameras(), &self.options, Message::PickLens, framing))
+        .push(interface::option_row("Calidad", quality))
+        .push(
             toggler(self.options.saver)
-                .label("Modo ahorro (15 fps)")
+                .label("Modo ahorro")
                 .text_size(15)
                 .on_toggle_maybe(idle.then_some(Message::SetSaver)),
+        )
+        .push(
             toggler(self.options.preview)
                 .label("Mostrar vista previa")
                 .text_size(15)
                 .on_toggle(Message::ShowPreview),
-            small_button(if self.advanced { "Ocultar avanzados" } else { "Ajustes avanzados" }, Message::ToggleAdvanced),
-        ].spacing(12);
+        )
+        .push(
+            toggler(self.options.auto_pause)
+                .label("Pausa automática")
+                .text_size(15)
+                .on_toggle_maybe((!self.pause_unavailable || idle).then_some(Message::SetAutoPause)),
+        )
+        .push(
+            toggler(self.options.mic)
+                .label("Usar el micrófono del celular")
+                .text_size(15)
+                .on_toggle_maybe((!matches!(self.phase, Phase::Stopping)).then_some(Message::SetMic)),
+        )
+        .push(small_button(if self.advanced { "Ocultar avanzados" } else { "Ajustes avanzados" }, Message::ToggleAdvanced))
+        .spacing(12);
+        if self.pause_unavailable && !idle {
+            controls = controls.push(text("Reinstala el filtro Ixtli para usar la pausa automática.").size(13).color(AMBER));
+        }
+        if self.options.mic {
+            let note = match &self.microphone {
+                Some(Ok(())) => text("Micrófono activo. Elige «CABLE Output» en tu videollamada.").color(JADE),
+                Some(Err(error)) => text(error).color(AMBER),
+                None if idle => text("Usa VB-CABLE y elige «CABLE Output» en tu videollamada.").color(MUTED),
+                None => text("Conectando el micrófono…").color(MUTED),
+            };
+            controls = controls.push(note.size(13));
+            if !matches!(self.microphone, Some(Ok(()))) {
+                controls = controls.push(small_button("Obtener VB-CABLE", Message::OpenAudioDriver));
+            }
+        }
         if self.advanced {
             controls = controls.push(
                 column![
@@ -939,7 +1075,7 @@ impl App {
                 toggler(self.options.mirror)
                     .label("Espejo")
                     .text_size(15)
-                    .on_toggle_maybe(idle.then_some(Message::SetMirror)),
+                    .on_toggle_maybe(framing.then_some(Message::SetMirror)),
                 ].spacing(12),
             );
         }
@@ -947,60 +1083,21 @@ impl App {
     }
 
     fn preview_card(&self, desktop: bool) -> Element<'_, Message> {
-        let (w, h) = super::windows_camera::output_size(&self.options);
-        let title = if matches!(self.phase, Phase::Reframing) { "Aplicando encuadre…" } else { "Vista previa de salida" };
-        let view: Element<'_, Message> = if let Some(frame) = &self.picture {
-            let max_width = if w < h {
-                if desktop { 208 } else { 184 }
-            } else if desktop {
-                900
-            } else {
-                540
-            };
-            container(image(frame.clone()).width(Length::Fill).height(Length::Shrink).content_fit(ContentFit::Contain))
-                .max_width(max_width)
-                .width(Length::Fill)
-                .padding(1)
-                .style(|_| container::Style {
-                    border: iced::border::rounded(0).color(interface::LINE).width(1),
-                    ..Default::default()
-                })
-                .into()
+        let note = if !self.options.preview {
+            "Vista previa desactivada"
+        } else if self.video.is_none() {
+            "La cámara está apagada"
         } else {
-            let note = if !self.options.preview { "Vista previa desactivada" } else if self.video.is_some() {
-                "Esperando la imagen del celular…"
-            } else { "La cámara está apagada" };
-            container(text(note).size(14).color(MUTED))
-                .center_x(Length::Fill).center_y(if desktop { 242 } else { 102 })
-                .style(|_| container::Style {
-                    background: Some(interface::INSET.into()),
-                    border: iced::border::rounded(8).color(interface::LINE).width(1),
-                    ..Default::default()
-                }).into()
+            "Esperando la imagen del celular…"
         };
-        interface::card(column![
-            interface::option_row(title, text(format!("{w} × {h}")).size(13).color(MUTED).into()),
-            container(view).center_x(Length::Fill),
-        ].spacing(12))
+        interface::preview_card(self.picture.as_ref(), self.options.output_size(), note, desktop, None)
     }
 
     fn framing_card(&self) -> Element<'_, Message> {
         let enabled = self.can_set_framing();
-        let current = phone_position(self.options.facing, self.options.rotation);
-        let mut rotations = row![].spacing(6);
-        for (degrees, label) in [(0, "De pie"), (270, "Izquierda"), (90, "Derecha"), (180, "Invertida")] {
-            rotations = rotations.push(rotation_button(degrees, label, current == degrees, enabled));
-        }
-        interface::card(column![text("Posición del celular").size(15).font(BOLD)].spacing(10)
-            .push(rotations)
-            .push(text("La marca señala hacia dónde apunta el borde superior del celular.").size(12).color(MUTED))
-            .push(interface::option_row("Formato de salida", interface::segmented(
-                &[(Aspect::Wide, "16:9"), (Aspect::Classic, "4:3"), (Aspect::Portrait, "9:16")],
-                self.options.aspect, Message::PickAspect, self.video.is_none(),
-            )))
-            .push(interface::option_row("Encuadre", interface::segmented(
-                &[(false, "Completa"), (true, "Rellenar")], self.options.fill_frame, Message::SetFill, enabled,
-            ))))
+        interface::card(interface::phone_position(&self.options, Message::PickRotation, enabled)
+            .push(interface::output_format(self.options.aspect, Message::PickAspect, self.video.is_none()))
+            .push(interface::framing_mode(self.options.fill_frame, Message::SetFill, enabled)))
     }
 
     fn can_set_framing(&self) -> bool {
@@ -1038,7 +1135,7 @@ impl App {
         let (phase, enabled) = match self.phase {
             Phase::Off | Phase::Failed(_) => (Power::Off, self.can_start()),
             Phase::Starting | Phase::Recovering | Phase::Reframing => (Power::Starting, true),
-            Phase::Live => (Power::Live, true),
+            Phase::Live | Phase::Paused => (Power::Live, true),
             Phase::Stopping => (Power::Stopping, false),
         };
         interface::power_button(phase, enabled.then_some(Message::Power))
@@ -1084,6 +1181,18 @@ impl App {
             }
         }
         let failed = matches!(progress, Progress::Failed(_) | Progress::DiscoveryTimeout);
+        if failed || matches!(progress, Progress::Waiting) {
+            contents = contents.push(
+                text("Para usar un código, abre «Vincular dispositivo con código de vinculación» en Android.")
+                    .size(13).color(MUTED),
+            ).push(row![
+                text_input("IP:puerto", &self.pair_address).on_input(Message::PairAddress)
+                    .width(Length::FillPortion(3)),
+                text_input("Código", &self.pair_code).on_input(Message::PairCode)
+                    .on_submit(Message::PairManually).width(Length::FillPortion(2)),
+                form_button("Vincular", self.can_pair_manually().then_some(Message::PairManually)),
+            ].spacing(6).align_y(Alignment::Center));
+        }
         let label = if failed || matches!(progress, Progress::Done(_)) {
             "Cerrar"
         } else {
@@ -1095,89 +1204,12 @@ impl App {
         }
         interface::card(contents.push(actions))
     }
-}
 
-// Al mirar el celular desde la lente frontal, los giros laterales se ven al revés.
-fn lens_turn(facing: Facing, degrees: u16) -> u16 {
-    match facing {
-        Facing::Front => (360 - degrees % 360) % 360,
-        Facing::Back => degrees % 360,
+    fn can_pair_manually(&self) -> bool {
+        !self.pairing_busy && !self.reconnecting
+            && matches!(self.progress, Some(Progress::Waiting | Progress::Failed(_) | Progress::DiscoveryTimeout))
+            && self.pair_code.len() == 6 && sys::valid_addr(self.pair_address.trim())
     }
-}
-
-fn phone_position(facing: Facing, rotation: Rotation) -> u16 {
-    let upright = Rotation::Auto.degrees(facing, None);
-    let offset = (rotation.degrees(facing, None) + 360 - upright) % 360;
-    lens_turn(facing, offset)
-}
-
-fn rotation_for_position(facing: Facing, position: u16) -> Rotation {
-    if position == 0 {
-        Rotation::Auto
-    } else {
-        Rotation::Fixed((Rotation::Auto.degrees(facing, None) + lens_turn(facing, position)) % 360)
-    }
-}
-
-#[cfg(test)]
-mod framing_tests {
-    use super::*;
-
-    #[test]
-    fn lateral_positions_match_the_observed_front_and_rear_images() {
-        let defaults = Options::default();
-        assert_eq!(defaults.aspect, Aspect::Wide);
-        assert_eq!(defaults.rotation.degrees(Facing::Front, None), 270);
-        for facing in [Facing::Front, Facing::Back] {
-            assert_eq!(rotation_for_position(facing, 270), Rotation::Fixed(0));
-            assert_eq!(rotation_for_position(facing, 90), Rotation::Fixed(180));
-            assert_eq!(rotation_for_position(facing, 0), Rotation::Auto);
-        }
-    }
-
-    #[test]
-    fn saved_rotation_and_lens_switch_keep_the_selected_pose_consistent() {
-        for position in [0, 90, 180, 270] {
-            let rear = rotation_for_position(Facing::Back, position);
-            assert_eq!(phone_position(Facing::Back, rear), position);
-            let front = rotation_for_position(Facing::Front, phone_position(Facing::Back, rear));
-            assert_eq!(phone_position(Facing::Front, front), position);
-        }
-        assert_eq!(phone_position(Facing::Front, Rotation::Fixed(0)), 270);
-    }
-}
-
-fn rotation_button(degrees: u16, label: &'static str, selected: bool, enabled: bool) -> Element<'static, Message> {
-    let sideways = matches!(degrees, 90 | 270);
-    let (w, h) = if sideways { (28, 17) } else { (17, 28) };
-    let outline = container(Space::new(w, h)).style(|_| container::Style {
-        border: iced::border::rounded(3).color(MUTED).width(1),
-        ..Default::default()
-    });
-    let (mark_w, mark_h) = if sideways { (3, 7) } else { (7, 3) };
-    let marker = container(Space::new(mark_w, mark_h)).style(|_| container::Style {
-        background: Some(JADE.into()),
-        ..Default::default()
-    });
-    let marker = container(marker)
-        .width(w).height(h)
-        .padding(2)
-        .align_x(match degrees { 90 => Alignment::End, 270 => Alignment::Start, _ => Alignment::Center })
-        .align_y(match degrees { 0 => Alignment::Start, 180 => Alignment::End, _ => Alignment::Center });
-    let icon = container(stack![outline, marker]).center_x(Length::Fill).center_y(30);
-    button(column![icon, text(label).size(12)].spacing(3).align_x(Alignment::Center))
-        .width(Length::Fill)
-        .padding([5, 2])
-        .on_press_maybe(enabled.then_some(Message::PickRotation(degrees)))
-        .style(move |_, status| button::Style {
-            background: Some(if selected || matches!(status, button::Status::Hovered | button::Status::Pressed) {
-                interface::LINE.into()
-            } else { interface::INSET.into() }),
-            text_color: interface::TEXT,
-            border: iced::border::rounded(8).color(if selected { JADE } else { interface::LINE }).width(1),
-            ..Default::default()
-        })
-        .into()
 }
 
 fn diagnostic_steps(report: Diagnostic) -> iced::widget::Column<'static, Message> {

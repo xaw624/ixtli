@@ -21,6 +21,7 @@ Uso:
   ixtli                      Abre la ventana.
   ixtli --encender           Abre la ventana y enciende la cámara de una vez.
   ixtli estado               Revisa si todo está listo.
+  ixtli actualizaciones      Consulta GitHub Releases.
   ixtli encender [opciones]  Enciende la cámara desde la terminal (Ctrl+C para apagar).
   ixtli vista                Abre una ventana con la imagen de la cámara.
   ixtli wifi                 Pasa a WiFi el teléfono conectado por USB y lo recuerda.
@@ -69,6 +70,19 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         },
         Some("estado" | "status") => status(),
+        Some("actualizaciones") => {
+            use crate::plat::linux_update::{self, Check};
+            match linux_update::check() {
+                Ok(Check::Current) => println!("Ixtli está al día."),
+                Ok(Check::NoRelease) => println!("Todavía no hay una publicación estable."),
+                Ok(Check::Available(release)) => println!("Ixtli {} disponible.", release.version()),
+                Err(error) => {
+                    eprintln!("{error}");
+                    return ExitCode::FAILURE;
+                }
+            }
+            ExitCode::SUCCESS
+        }
         Some("vista") => match gui::run_viewer() {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
@@ -382,6 +396,7 @@ fn lenses() -> ExitCode {
 /// Lee las opciones de «encender» sobre las guardadas en la ventana.
 fn read_options(flags: &[String]) -> Result<Options, ExitCode> {
     let mut options = config::load();
+    let facing_before = options.facing;
     for flag in flags {
         match flag.as_str() {
             "--frontal" => options.facing = Facing::Front,
@@ -424,6 +439,11 @@ fn read_options(flags: &[String]) -> Result<Options, ExitCode> {
                 eprintln!("No conozco la opción «{other}».\n\n{HELP}");
                 return Err(ExitCode::from(2));
             }
+        }
+    }
+    if options.facing != facing_before && !flags.iter().any(|flag| flag.starts_with("--giro=")) {
+        if let Some(position) = options.rotation.phone_position(facing_before) {
+            options.rotation = Rotation::for_position(options.facing, position);
         }
     }
     Ok(options)

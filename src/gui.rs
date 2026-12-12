@@ -14,23 +14,18 @@ use iced::{
 };
 
 use crate::audio;
-use crate::config::{self, Facing, Options, Quality, Rotation};
+use crate::config::{self, Aspect, Facing, Options, Quality, Rotation};
 use crate::engine::{Engine, Phase, Snapshot};
 use crate::interface::{
-    self, card, choice_button, dot, form_button, inset, option_row, segmented, small_button,
-    theme, AMBER, BOLD, GRAY, INSET, JADE, MUTED, ON_ACCENT, RED,
+    self, card, dot, form_button, option_row, segmented, small_button, theme, AMBER, BOLD,
+    DESKTOP_LAYOUT, GRAY, INSET, JADE, MUTED, RED, WINDOW_WIDTH,
 };
 use crate::measure::Battery;
 use crate::pairing::{self, render_qr, Progress};
+use crate::plat::linux_update::{self, Check, Installer};
 use crate::preview::Preview;
 use crate::relay;
 use crate::sys::{self, Link, Phone, Tool};
-
-
-const ICON_RIGHT: &[u8] = include_bytes!("../assets/iconos/girar-derecha.svg");
-const ICON_LEFT: &[u8] = include_bytes!("../assets/iconos/girar-izquierda.svg");
-const ICON_MIRROR: &[u8] = include_bytes!("../assets/iconos/espejo.svg");
-
 
 /// Abre la ventana principal. Con `autostart` enciende la cámara al abrir.
 pub fn run(autostart: bool) -> iced::Result {
@@ -49,8 +44,8 @@ pub fn run(autostart: bool) -> iced::Result {
         .subscription(App::subscription)
         .theme(App::theme)
         .window(window::Settings {
-            size: Size::new(440.0, 780.0),
-            min_size: Some(Size::new(380.0, 480.0)),
+            size: Size::new(WINDOW_WIDTH, 640.0),
+            min_size: Some(Size::new(440.0, 480.0)),
             platform_specific: window::settings::PlatformSpecific {
                 application_id: "ixtli".to_string(),
                 ..Default::default()
@@ -58,11 +53,12 @@ pub fn run(autostart: bool) -> iced::Result {
             ..Default::default()
         })
         .run_with(move || {
-            let app = App::new(for_window);
+            let mut app = App::new(for_window);
             if autostart {
                 app.engine.start(app.options);
             }
-            (app, Task::none())
+            let updates = app.check_updates();
+            (app, updates)
         });
     // Al cerrar la ventana se apaga la cámara y se quita el micrófono virtual.
     engine.shutdown();
@@ -168,7 +164,7 @@ struct App {
     viewer: Option<Child>,
     /// Ángulo que marca el control mientras se arrastra.
     angle_draft: i16,
-    icons: Icons,
+    window_width: f32,
     /// El código QR para vincular, ya dibujado, con el texto que lleva.
     qr: Option<(String, image::Handle)>,
     /// Formulario de vinculación con código: dirección, código y, si hace
@@ -176,6 +172,21 @@ struct App {
     pair_addr: String,
     pair_code: String,
     connect_addr: String,
+    updates: UpdateState,
+    updates_open: bool,
+}
+
+#[derive(Default)]
+enum UpdateState {
+    #[default]
+    Idle,
+    Checking,
+    Checked(Check),
+    Downloading(String),
+    Downloaded(Installer),
+    Installing(Installer),
+    Installed(String),
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -183,9 +194,9 @@ enum Message {
     Tick,
     Frame,
     Power,
-    AutoRotation,
-    Rotate { clockwise: bool },
-    Mirror,
+    Rotate(Rotation),
+    Mirror(bool),
+    Resized(f32),
     /// El control del ángulo se está moviendo (todavía no se aplica).
     AngleDrag(i16),
     AngleApply,
@@ -194,6 +205,8 @@ enum Message {
     Attach,
     Facing(Facing),
     Quality(Quality),
+    Aspect(Aspect),
+    Fill(bool),
     Saver(bool),
     /// Otro lente del mismo lado, por su número de cámara (`None`, el principal).
     Lens(Option<u16>),
@@ -212,6 +225,14 @@ enum Message {
     ConnectAddrInput(String),
     ConnectAddrSubmit,
     CopyInstall,
+    ToggleUpdates,
+    CheckUpdates,
+    CheckedUpdates(Result<Check, String>),
+    DownloadUpdate,
+    DownloadedUpdate(Result<Installer, String>),
+    InstallUpdate,
+    InstalledUpdate(Result<(), String>),
+    CloseAfterUpdate,
 }
 
 /// Qué tan bien está cada requisito.
@@ -242,7 +263,7 @@ impl App {
             state: engine.snapshot(),
             engine,
             angle_draft: options.angle,
-            icons: Icons::load(),
+            window_width: WINDOW_WIDTH,
             options,
             copied: false,
             preview: Preview::spawn(),
@@ -252,6 +273,8 @@ impl App {
             pair_addr: String::new(),
             pair_code: String::new(),
             connect_addr: String::new(),
+            updates: UpdateState::Idle,
+            updates_open: false,
         }
     }
 
@@ -265,11 +288,15 @@ impl App {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let tick = iced::time::every(Duration::from_millis(300)).map(|_| Message::Tick);
+        let status = Subscription::batch([
+            iced::time::every(Duration::from_millis(300)).map(|_| Message::Tick),
+            window::resize_events().map(|(_, size)| Message::Resized(size.width)),
+            iced::time::every(crate::update::CHECK_EVERY).map(|_| Message::CheckUpdates),
+        ]);
         if self.preview_embedded() {
-            Subscription::batch([tick, frames()])
+            Subscription::batch([status, frames()])
         } else {
-            tick
+            status
         }
     }
 
@@ -284,11 +311,14 @@ impl App {
         // Mientras otro programa usa la cámara no se puede cambiar su tamaño.
         let blocked = match &message {
             Message::Quality(_) => self.quality_locked(),
+            Message::Aspect(aspect) => {
+                self.format_locked() || (!self.framing_available() && *aspect != Aspect::Wide)
+            }
+            Message::Fill(fill) => !self.framing_available() && *fill,
             Message::Facing(_)
             | Message::Lens(_)
             | Message::Saver(_)
-            | Message::AutoRotation
-            | Message::Rotate { .. }
+            | Message::Rotate(_)
             | Message::AngleApply
             | Message::AngleReset => self.image_locked(),
             _ => false,
@@ -299,19 +329,57 @@ impl App {
         }
         match message {
             Message::Tick | Message::Frame => {}
-            Message::AutoRotation => {
-                self.options.rotation = match self.options.rotation {
-                    Rotation::Auto => Rotation::Fixed(0),
-                    Rotation::Fixed(_) => Rotation::Auto,
+            Message::ToggleUpdates => self.updates_open = !self.updates_open,
+            Message::CheckUpdates => return self.check_updates(),
+            Message::CheckedUpdates(result) => {
+                self.updates = match result {
+                    Ok(check) => {
+                        self.updates_open |= matches!(check, Check::Available(_));
+                        UpdateState::Checked(check)
+                    }
+                    Err(error) => UpdateState::Failed(error),
                 };
+            }
+            Message::DownloadUpdate => {
+                if let UpdateState::Checked(Check::Available(release)) = &self.updates {
+                    let release = release.clone();
+                    self.updates = UpdateState::Downloading(release.version().into());
+                    return run_update(
+                        move || linux_update::download(release), Message::DownloadedUpdate,
+                    );
+                }
+            }
+            Message::DownloadedUpdate(result) => {
+                self.updates = match result {
+                    Ok(installer) => UpdateState::Downloaded(installer),
+                    Err(error) => UpdateState::Failed(error),
+                };
+            }
+            Message::InstallUpdate => {
+                if let UpdateState::Downloaded(installer) = &self.updates {
+                    if self.engine.snapshot().phase == Phase::Off {
+                        let installer = installer.clone();
+                        self.updates = UpdateState::Installing(installer.clone());
+                        return run_update(move || installer.install(), Message::InstalledUpdate);
+                    }
+                }
+            }
+            Message::InstalledUpdate(result) => {
+                if let UpdateState::Installing(installer) = &self.updates {
+                    self.updates = match result {
+                        Ok(()) => UpdateState::Installed(installer.version().into()),
+                        Err(error) => UpdateState::Failed(error),
+                    };
+                }
+            }
+            Message::CloseAfterUpdate => return iced::exit(),
+            Message::Resized(width) => self.window_width = width,
+            Message::Rotate(rotation) => {
+                self.options.rotation = rotation;
                 self.options_changed();
             }
-            Message::Rotate { clockwise } => {
-                self.options.rotation = self.options.rotation.turned(clockwise);
-                self.options_changed();
-            }
-            Message::Mirror => {
-                self.options.mirror = !self.options.mirror;
+            Message::Mirror(mirror) => {
+                self.options.mirror = mirror;
                 self.options_changed();
             }
             Message::AngleDrag(angle) => self.angle_draft = config::clamp_angle(angle),
@@ -345,21 +413,27 @@ impl App {
             Message::Attach => self.close_viewer(),
             Message::Power => {
                 if self.state.phase == Phase::Off {
-                    self.engine.start(self.options);
+                    if self.can_start() {
+                        self.engine.start(self.options);
+                    }
                 } else {
                     self.engine.stop();
                 }
             }
             Message::Facing(facing) => {
-                // Los lentes son de un lado: al cambiar de lado se vuelve al principal.
-                if self.options.facing != facing {
-                    self.options.lens = None;
-                }
-                self.options.facing = facing;
+                self.options.change_facing(facing);
                 self.options_changed();
             }
             Message::Quality(quality) => {
                 self.options.quality = quality;
+                self.options_changed();
+            }
+            Message::Aspect(aspect) => {
+                self.options.aspect = aspect;
+                self.options_changed();
+            }
+            Message::Fill(fill) => {
+                self.options.fill_frame = fill;
                 self.options_changed();
             }
             Message::Lens(lens) => {
@@ -438,6 +512,16 @@ impl App {
         Task::none()
     }
 
+    fn check_updates(&mut self) -> Task<Message> {
+        if matches!(self.updates, UpdateState::Checking | UpdateState::Downloading(_)
+            | UpdateState::Downloaded(_) | UpdateState::Installing(_) | UpdateState::Installed(_))
+        {
+            return Task::none();
+        }
+        self.updates = UpdateState::Checking;
+        run_update(linux_update::check, Message::CheckedUpdates)
+    }
+
     /// Guarda las opciones y, si la cámara está encendida, la reinicia con ellas.
     fn options_changed(&mut self) {
         config::save(&self.options);
@@ -462,6 +546,14 @@ impl App {
         self.size_locked()
     }
 
+    fn format_locked(&self) -> bool {
+        self.state.phase != Phase::Off || self.size_locked()
+    }
+
+    fn framing_available(&self) -> bool {
+        self.state.fixed_size || self.state.cam.is_none()
+    }
+
     /// Sin la cámara interna (módulo viejo), la cámara, el modo ahorro, el
     /// lente y el giro también cambian el tamaño.
     fn image_locked(&self) -> bool {
@@ -474,7 +566,7 @@ impl App {
             return None;
         }
         let names: Vec<&str> = self.state.cam_users.iter().map(|name| program_name(name)).collect();
-        let what = if self.state.fixed_size { "la calidad" } else { "la cámara, la calidad, el modo ahorro o el giro" };
+        let what = if self.state.fixed_size { "la calidad o el formato" } else { "la cámara, la calidad, el modo ahorro o el giro" };
         Some(
             text(format!(
                 "{} está usando la cámara «Ixtli». Para cambiar {what}, apaga la cámara en la videollamada.",
@@ -488,20 +580,69 @@ impl App {
 
     fn can_start(&self) -> bool {
         self.state.checked
+            && !matches!(self.updates, UpdateState::Installing(_) | UpdateState::Installed(_))
             && self.state.deps.problem(self.options.mic).is_none()
             && matches!(self.state.phone, Phone::Ready { .. })
     }
 
     fn view(&self) -> Element<'_, Message> {
+        let desktop = self.window_width >= DESKTOP_LAYOUT;
+        let main = column![self.status_card(), self.power_button()]
+            .push_maybe(self.updates_open.then(|| self.update_card()))
+            .push(self.preview_card(desktop))
+            .spacing(12);
+        let controls = column![self.requirements_card()]
+            .push_maybe(self.pairing_card())
+            .push(self.framing_card())
+            .push(self.options_card())
+            .spacing(12);
         interface::layout(
-            column![interface::header("Tu celular como cámara web y micrófono"), self.status_card()]
-                .push_maybe(self.pairing_card())
-                .push_maybe(self.preview_card())
-                .push(self.requirements_card())
-                .push(self.options_card())
-                .push(self.power_button())
-                .push(text("Funciona con scrcpy y v4l2loopback.").size(11).color(GRAY)),
+            desktop,
+            row![
+                interface::header("Tu celular como cámara web y micrófono"),
+                horizontal_space(),
+                small_button("Actualizaciones", Message::ToggleUpdates),
+            ].spacing(8).align_y(Alignment::Center).into(),
+            main,
+            controls,
         )
+    }
+
+    fn update_card(&self) -> Element<'_, Message> {
+        let (detail, action) = match &self.updates {
+            UpdateState::Idle => ("Consulta las publicaciones de Ixtli en GitHub.".into(), None),
+            UpdateState::Checking => ("Buscando actualizaciones…".into(), None),
+            UpdateState::Checked(Check::Current) => ("Estás usando la versión más reciente.".into(), None),
+            UpdateState::Checked(Check::NoRelease) => ("Todavía no hay una publicación estable.".into(), None),
+            UpdateState::Checked(Check::Available(release)) => (
+                format!("Ixtli {} está disponible.", release.version()),
+                Some(("Descargar", Some(Message::DownloadUpdate))),
+            ),
+            UpdateState::Downloading(version) => (format!("Descargando Ixtli {version}…"), None),
+            UpdateState::Downloaded(installer) => {
+                let off = self.state.phase == Phase::Off;
+                let detail = if off {
+                    format!("Ixtli {} está listo para instalarse.", installer.version())
+                } else {
+                    "Apaga la cámara para instalar la actualización.".into()
+                };
+                (detail, Some(("Instalar", off.then_some(Message::InstallUpdate))))
+            }
+            UpdateState::Installing(installer) => (format!("Instalando Ixtli {}…", installer.version()), None),
+            UpdateState::Installed(version) => (
+                format!("Ixtli {version} está instalado. Vuelve a abrir Ixtli para usarlo."),
+                Some(("Cerrar Ixtli", Some(Message::CloseAfterUpdate))),
+            ),
+            UpdateState::Failed(error) => (error.clone(), None),
+        };
+        let mut actions = row![].spacing(8);
+        if matches!(self.updates, UpdateState::Idle | UpdateState::Checked(_) | UpdateState::Failed(_)) {
+            actions = actions.push(small_button("Buscar actualizaciones", Message::CheckUpdates));
+        }
+        if let Some((label, message)) = action {
+            actions = actions.push(form_button(label, message));
+        }
+        card(column![text("Actualizaciones").size(16).font(BOLD), text(detail).size(13), actions].spacing(10))
     }
 
     fn status_card(&self) -> Element<'_, Message> {
@@ -554,7 +695,7 @@ impl App {
                 None => (
                     GRAY,
                     "Apagado",
-                    "Completa lo que falta en la lista de abajo.".to_string(),
+                    "Revisa los requisitos para conectar el teléfono.".into(),
                 ),
             },
         };
@@ -573,21 +714,20 @@ impl App {
     }
 
     /// La imagen de la cámara, o el aviso de que está en otra ventana.
-    fn preview_card(&self) -> Option<Element<'_, Message>> {
-        if !self.options.preview || self.state.phase == Phase::Off {
-            return None;
-        }
+    fn preview_card(&self, desktop: bool) -> Element<'_, Message> {
         let (handle, note, action) = if self.viewer.is_some() {
-            (None, "La vista previa está en otra ventana.", small_button("Acoplar", Message::Attach))
+            (None, "La vista previa está en otra ventana.", Some(small_button("Acoplar", Message::Attach)))
+        } else if !self.options.preview {
+            (None, "Vista previa desactivada", None)
+        } else if self.state.phase == Phase::Off {
+            (None, "La cámara está apagada", None)
+        } else if !self.state.fixed_size {
+            (None, "Para ver la vista previa, actualiza la cámara virtual.", None)
         } else {
-            let note = if self.state.fixed_size {
-                "Esperando la imagen…"
-            } else {
-                "Para ver la vista previa, actualiza la cámara virtual."
-            };
-            (self.picture.handle.as_ref(), note, small_button("Desacoplar", Message::Detach))
+            (self.picture.handle.as_ref(), "Esperando la imagen del celular…",
+                Some(small_button("Desacoplar", Message::Detach)))
         };
-        Some(interface::preview_card(handle, note, Some(action)))
+        interface::preview_card(handle, self.options.output_size(), note, desktop, action)
     }
 
     fn requirements_card(&self) -> Element<'_, Message> {
@@ -858,11 +998,13 @@ impl App {
         let list = column![]
             .push_maybe(self.lock_note())
             .push(facing)
-            .push_maybe(self.lens_row())
+            .push_maybe(interface::lens_row(
+                self.state.cameras.as_deref(), options, Message::Lens, !self.image_locked(),
+            ))
             .push(quality)
             .push(self.saver_row())
-            .push(self.rotation_row())
             .push(self.angle_row())
+            .push(option_row("Espejo", toggler(options.mirror).on_toggle(Message::Mirror).into()))
             .push(option_row(
                 "Usar el micrófono del celular",
                 toggler(options.mic).on_toggle(Message::Mic).into(),
@@ -875,47 +1017,18 @@ impl App {
         card(list)
     }
 
-    /// Lentes del lado elegido. Solo aparece si el teléfono tiene más de uno.
-    fn lens_row(&self) -> Option<Element<'_, Message>> {
-        let cameras = self.state.cameras.as_deref()?;
-        let lenses: Vec<_> = config::lenses(cameras, self.options.facing)
-            .into_iter()
-            .filter_map(|camera| Some((camera.id.parse::<u16>().ok()?, camera)))
-            .collect();
-        if lenses.len() < 2 {
-            return None;
-        }
-        // Si el lente guardado no existe en este teléfono, se usa el principal.
-        let current = lenses.iter().position(|(id, _)| Some(*id) == self.options.lens).unwrap_or(0);
-        let mut controls = row![].spacing(4);
-        for (position, (id, _)) in lenses.iter().enumerate() {
-            let (label, lens) = match position {
-                0 => ("Principal".to_string(), None),
-                // El mismo número que muestra «ixtli lentes».
-                _ => (id.to_string(), Some(*id)),
-            };
-            controls = controls.push(choice_button(
-                text(label).size(13).into(),
-                position == current,
-                Message::Lens(lens),
-                !self.image_locked(),
+    fn framing_card(&self) -> Element<'_, Message> {
+        let options = &self.options;
+        let available = self.framing_available();
+        let controls = interface::phone_position(options, Message::Rotate, !self.image_locked())
+            .push(interface::output_format(
+                options.aspect, Message::Aspect,
+                !self.format_locked() && (available || options.aspect != Aspect::Wide),
+            ))
+            .push(interface::framing_mode(
+                options.fill_frame, Message::Fill, available || options.fill_frame,
             ));
-        }
-        let detail = match lenses[current].1.megapixels() {
-            Some(mp) => format!("Sensor de {mp} MP. Prueba cuál es el gran angular."),
-            None => "Prueba cuál es el gran angular.".to_string(),
-        };
-        Some(
-            row![
-                column![text("Lente").size(15), text(detail).size(12).color(MUTED)]
-                    .spacing(2)
-                    .width(Length::Fill),
-                inset(controls),
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center)
-            .into(),
-        )
+        card(controls)
     }
 
     /// Modo ahorro. Encendido, dice qué tamaño se está usando.
@@ -936,42 +1049,12 @@ impl App {
         .into()
     }
 
-    /// Giro: automático, cuartos de vuelta a cada lado y efecto espejo.
-    fn rotation_row(&self) -> Element<'_, Message> {
-        let auto = self.options.rotation == Rotation::Auto;
-        let current = match self.options.rotation {
-            Rotation::Auto => "Automático".to_string(),
-            Rotation::Fixed(degrees) => format!("{degrees}°"),
-        };
-        let controls = row![
-            choice_button(text("Auto").size(13).into(), auto, Message::AutoRotation, !self.image_locked()),
-            choice_button(icon(&self.icons.left), false, Message::Rotate { clockwise: false }, !self.image_locked()),
-            choice_button(icon(&self.icons.right), false, Message::Rotate { clockwise: true }, !self.image_locked()),
-            choice_button(
-                icon(if self.options.mirror { &self.icons.mirror_on } else { &self.icons.mirror }),
-                self.options.mirror,
-                Message::Mirror,
-                true,
-            ),
-        ]
-        .spacing(4);
-        row![
-            column![text("Giro").size(15), text(current).size(12).color(MUTED)]
-                .spacing(2)
-                .width(Length::Fill),
-            inset(controls),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
     /// Giro extra a cualquier ángulo. Se aplica al soltar el control.
     fn angle_row(&self) -> Element<'_, Message> {
         let mut controls = row![
             slider(-180..=180, self.angle_draft, Message::AngleDrag)
                 .on_release(Message::AngleApply)
-                .width(Length::Fixed(150.0)),
+                .width(Length::Fixed(110.0)),
             text(format!("{}°", self.angle_draft)).size(13).width(Length::Fixed(42.0)),
         ]
         .spacing(10)
@@ -994,6 +1077,17 @@ impl App {
         let enabled = self.state.phase != Phase::Off || self.can_start();
         interface::power_button(phase, enabled.then_some(Message::Power))
     }
+}
+
+fn run_update<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+    finished: fn(Result<T, String>) -> Message,
+) -> Task<Message> {
+    let (send, receive) = iced::futures::channel::oneshot::channel();
+    std::thread::spawn(move || { let _ = send.send(work()); });
+    Task::perform(receive, move |outcome| {
+        finished(outcome.unwrap_or_else(|_| Err("No se completó la actualización.".into())))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,57 +1148,6 @@ fn field<'a>(
         .size(13)
         .padding(8)
         .font(Font::MONOSPACE)
-}
-
-
-/// Iconos de los botones de giro, ya dibujados en el color que les toca.
-struct Icons {
-    left: image::Handle,
-    right: image::Handle,
-    mirror: image::Handle,
-    mirror_on: image::Handle,
-}
-
-impl Icons {
-    fn load() -> Icons {
-        Icons {
-            left: render_icon(ICON_LEFT, MUTED),
-            right: render_icon(ICON_RIGHT, MUTED),
-            mirror: render_icon(ICON_MIRROR, MUTED),
-            mirror_on: render_icon(ICON_MIRROR, ON_ACCENT),
-        }
-    }
-}
-
-/// Dibuja un icono SVG como imagen de un solo color. Se dibuja al cuádruple
-/// del tamaño en que se muestra para que se vea nítido en cualquier pantalla.
-fn render_icon(bytes: &[u8], color: Color) -> image::Handle {
-    use resvg::{tiny_skia, usvg};
-    const SIDE: u32 = 72;
-    let mut pixmap = tiny_skia::Pixmap::new(SIDE, SIDE).expect("tamaño de icono válido");
-    if let Ok(tree) = usvg::Tree::from_data(bytes, &usvg::Options::default()) {
-        let scale = SIDE as f32 / tree.size().width();
-        resvg::render(
-            &tree,
-            tiny_skia::Transform::from_scale(scale, scale),
-            &mut pixmap.as_mut(),
-        );
-    }
-    // Del dibujo solo se usa la transparencia; el color lo pone Ixtli.
-    let [red, green, blue, _] = color.into_rgba8();
-    let rgba: Vec<u8> = pixmap
-        .data()
-        .chunks_exact(4)
-        .flat_map(|pixel| [red, green, blue, pixel[3]])
-        .collect();
-    image::Handle::from_rgba(SIDE, SIDE, rgba)
-}
-
-fn icon<'a>(handle: &image::Handle) -> Element<'a, Message> {
-    image(handle.clone())
-        .width(Length::Fixed(18.0))
-        .height(Length::Fixed(18.0))
-        .into()
 }
 
 

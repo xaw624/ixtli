@@ -1,11 +1,14 @@
 //! Piezas visuales de Ixtli usadas por las ventanas de Linux y Windows.
 
 use iced::widget::{
-    button, column, container, horizontal_space, image, row, scrollable, text, Space,
+    button, column, container, horizontal_space, image, row, scrollable, stack, text, Space,
 };
 use iced::{
     border, color, font, Alignment, Background, Color, ContentFit, Element, Font, Length, Theme,
 };
+
+use crate::config::{self, Aspect, Options, Rotation};
+use crate::sys::PhoneCamera;
 
 // Paleta: fondo oscuro con acento verde jade.
 pub(crate) const BACKGROUND: Color = color!(0x12141a);
@@ -19,6 +22,8 @@ pub(crate) const AMBER: Color = color!(0xf5a524);
 pub(crate) const RED: Color = color!(0xe5484d);
 pub(crate) const GRAY: Color = color!(0x5b6270);
 pub(crate) const ON_ACCENT: Color = color!(0x06231d);
+pub(crate) const WINDOW_WIDTH: f32 = 1080.0;
+pub(crate) const DESKTOP_LAYOUT: f32 = 820.0;
 
 pub(crate) const BOLD: Font = Font {
     weight: font::Weight::Bold,
@@ -48,13 +53,21 @@ pub(crate) fn header<'a, Message: 'a>(subtitle: &'a str) -> Element<'a, Message>
 }
 
 pub(crate) fn layout<'a, Message: 'a>(
-    content: iced::widget::Column<'a, Message>,
+    desktop: bool,
+    toolbar: Element<'a, Message>,
+    main: iced::widget::Column<'a, Message>,
+    controls: iced::widget::Column<'a, Message>,
 ) -> Element<'a, Message> {
-    let content = content.spacing(14).padding(20).max_width(560);
-    container(scrollable(content))
-        .center_x(Length::Fill)
-        .height(Length::Fill)
-        .into()
+    let body: Element<'a, Message> = if desktop {
+        row![
+            scrollable(main).width(Length::Fill).height(Length::Fill),
+            scrollable(controls).width(338).height(Length::Fill),
+        ].spacing(16).into()
+    } else {
+        scrollable(main.push(controls)).height(Length::Fill).into()
+    };
+    container(container(column![toolbar, body].spacing(16).padding(18)).max_width(1480).width(Length::Fill))
+        .center_x(Length::Fill).height(Length::Fill).into()
 }
 
 pub(crate) fn status_card<'a, Message: Clone + 'a>(
@@ -81,27 +94,34 @@ pub(crate) fn status_card<'a, Message: Clone + 'a>(
 
 pub(crate) fn preview_card<'a, Message: Clone + 'a>(
     handle: Option<&image::Handle>,
+    size: (usize, usize),
     note: &'a str,
+    desktop: bool,
     action: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let picture: Element<'a, Message> = match handle {
         Some(handle) => image(handle.clone())
             .width(Length::Fill)
-            .height(Length::Fixed(230.0))
+            .height(Length::Fixed(if desktop { 360.0 } else { 230.0 }))
             .content_fit(ContentFit::Contain)
             .into(),
         None => container(text(note).size(13).color(MUTED))
             .center_x(Length::Fill)
-            .padding([24, 0])
+            .center_y(if desktop { 242 } else { 102 })
+            .style(|_| container::Style {
+                background: Some(INSET.into()),
+                border: border::rounded(8).color(LINE).width(1),
+                ..Default::default()
+            })
             .into(),
     };
-    let footer = row![
-        text("Vista previa").size(13).color(MUTED),
-        horizontal_space()
-    ]
-    .push_maybe(action)
-    .align_y(Alignment::Center);
-    card(column![picture, footer].spacing(12))
+    let (width, height) = size;
+    let title = row![
+        text("Vista previa de salida").size(15),
+        horizontal_space(),
+        text(format!("{width} × {height}")).size(13).color(MUTED),
+    ].spacing(8).align_y(Alignment::Center);
+    card(column![title, picture].push_maybe(action).spacing(12))
 }
 
 pub(crate) enum Power {
@@ -226,7 +246,6 @@ pub(crate) fn small_button<'a, Message: Clone + 'a>(
 
 /// Botón de un grupo de opciones; `selected` lo pinta de jade.
 /// Sin `enabled`, no responde y se ve apagado.
-#[cfg(target_os = "linux")]
 pub(crate) fn choice_button<'a, Message: Clone + 'a>(
     content: Element<'a, Message>,
     selected: bool,
@@ -254,7 +273,6 @@ pub(crate) fn choice_button<'a, Message: Clone + 'a>(
 }
 
 /// Fondo hundido para agrupar botones.
-#[cfg(target_os = "linux")]
 pub(crate) fn inset<'a, Message: Clone + 'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
@@ -266,6 +284,120 @@ pub(crate) fn inset<'a, Message: Clone + 'a>(
             ..container::Style::default()
         })
         .into()
+}
+
+pub(crate) fn output_format<'a, Message: Clone + 'a>(
+    aspect: Aspect,
+    pick: impl Fn(Aspect) -> Message,
+    enabled: bool,
+) -> Element<'a, Message> {
+    option_row("Formato de salida", segmented(
+        &[(Aspect::Wide, "16:9"), (Aspect::Classic, "4:3"), (Aspect::Portrait, "9:16")],
+        aspect, pick, enabled,
+    ))
+}
+
+pub(crate) fn framing_mode<'a, Message: Clone + 'a>(
+    fill: bool,
+    pick: impl Fn(bool) -> Message,
+    enabled: bool,
+) -> Element<'a, Message> {
+    option_row("Encuadre", segmented(
+        &[(false, "Completa"), (true, "Rellenar")], fill, pick, enabled,
+    ))
+}
+
+pub(crate) fn phone_position<'a, Message: Clone + 'a>(
+    options: &Options,
+    pick: impl Fn(Rotation) -> Message,
+    enabled: bool,
+) -> iced::widget::Column<'a, Message> {
+    let current = options.rotation.phone_position(options.facing);
+    let mut rotations = row![].spacing(6);
+    for (degrees, label) in [(0, "De pie"), (270, "Izquierda"), (90, "Derecha"), (180, "Invertida")] {
+        rotations = rotations.push(rotation_button(
+            degrees, label, current == Some(degrees), enabled.then(|| {
+                pick(Rotation::for_position(options.facing, degrees))
+            }),
+        ));
+    }
+    column![
+        row![text("Posición del celular").size(15).font(BOLD), horizontal_space(),
+            choice_button(text("Auto").size(13).into(), current.is_none(), pick(Rotation::Auto), enabled)
+        ].align_y(Alignment::Center),
+        rotations,
+    ].spacing(10)
+}
+
+fn rotation_button<'a, Message: Clone + 'a>(
+    degrees: u16, label: &'static str, selected: bool, action: Option<Message>,
+) -> Element<'a, Message> {
+    let sideways = matches!(degrees, 90 | 270);
+    let (w, h) = if sideways { (28, 17) } else { (17, 28) };
+    let outline = container(Space::new(w, h)).style(|_| container::Style {
+        border: border::rounded(3).color(MUTED).width(1),
+        ..Default::default()
+    });
+    let (mark_w, mark_h) = if sideways { (3, 7) } else { (7, 3) };
+    let marker = container(Space::new(mark_w, mark_h)).style(|_| container::Style {
+        background: Some(JADE.into()),
+        ..Default::default()
+    });
+    let marker = container(marker)
+        .width(w).height(h)
+        .padding(2)
+        .align_x(match degrees { 90 => Alignment::End, 270 => Alignment::Start, _ => Alignment::Center })
+        .align_y(match degrees { 0 => Alignment::Start, 180 => Alignment::End, _ => Alignment::Center });
+    let icon = container(stack![outline, marker]).center_x(Length::Fill).center_y(30);
+    button(column![icon, text(label).size(12)].spacing(3).align_x(Alignment::Center))
+        .width(Length::Fill)
+        .padding([5, 2])
+        .on_press_maybe(action)
+        .style(move |_, status| button::Style {
+            background: Some(if selected || matches!(status, button::Status::Hovered | button::Status::Pressed) {
+                LINE.into()
+            } else { INSET.into() }),
+            text_color: TEXT,
+            border: border::rounded(8).color(if selected { JADE } else { LINE }).width(1),
+            ..Default::default()
+        })
+        .into()
+}
+
+pub(crate) fn lens_row<'a, Message: Clone + 'a>(
+    cameras: Option<&[PhoneCamera]>,
+    options: &Options,
+    pick: impl Fn(Option<u16>) -> Message,
+    enabled: bool,
+) -> Option<Element<'a, Message>> {
+    let lenses: Vec<_> = config::lenses(cameras?, options.facing)
+        .into_iter()
+        .filter_map(|camera| Some((camera.id.parse::<u16>().ok()?, camera)))
+        .collect();
+    if lenses.len() < 2 {
+        return None;
+    }
+    let current = lenses.iter().position(|(id, _)| Some(*id) == options.lens).unwrap_or(0);
+    let mut controls = row![].spacing(4);
+    for (position, (id, _)) in lenses.iter().enumerate() {
+        let (label, lens) = if position == 0 {
+            ("Principal".to_string(), None)
+        } else {
+            (id.to_string(), Some(*id))
+        };
+        controls = controls.push(choice_button(
+            text(label).size(13).into(), position == current, pick(lens), enabled,
+        ));
+    }
+    let detail = match lenses[current].1.megapixels() {
+        Some(mp) => format!("Sensor de {mp} MP. Prueba cuál es el gran angular."),
+        None => "Prueba cuál es el gran angular.".to_string(),
+    };
+    Some(row![
+        column![text("Lente").size(15), text(detail).size(12).color(MUTED)]
+            .spacing(2).width(Length::Fill),
+        inset(controls),
+    ].spacing(12).align_y(Alignment::Center).into())
 }
 
 pub(crate) fn option_row<'a, Message: Clone + 'a>(

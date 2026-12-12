@@ -42,7 +42,6 @@ impl Aspect {
         }
     }
 
-    #[cfg(windows)]
     pub fn frame(self, quality: Quality) -> (usize, usize) {
         let (width, height) = quality.frame();
         match self {
@@ -98,8 +97,26 @@ impl Capture {
 
 /// Tasa de bits del modo ahorro. scrcpy usa 8 Mb/s, que sobra para 480p.
 const SAVER_BIT_RATE: &str = "2M";
+pub const PAUSE_AFTER: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl Options {
+    /// Tamaño de la cámara virtual y de su vista previa.
+    pub fn output_size(&self) -> (usize, usize) {
+        self.aspect.frame(self.quality)
+    }
+
+    /// Conserva la posición del celular al cambiar de cámara.
+    pub fn change_facing(&mut self, facing: Facing) {
+        if self.facing == facing {
+            return;
+        }
+        if let Some(position) = self.rotation.phone_position(self.facing) {
+            self.rotation = Rotation::for_position(facing, position);
+        }
+        self.facing = facing;
+        self.lens = None;
+    }
+
     /// Qué pedirle a la cámara. Sin modo ahorro es la calidad elegida a 30
     /// cuadros/s. Con modo ahorro se buscan en `cameras` (la lista del
     /// teléfono) un tamaño cercano a 480p y 15 o 24 cuadros/s; si no hay
@@ -184,13 +201,15 @@ impl Options {
 }
 
 impl Rotation {
-    /// El giro fijo que resulta de dar un cuarto de vuelta más.
-    pub fn turned(self, clockwise: bool) -> Rotation {
-        let current = match self {
-            Rotation::Auto => 0,
-            Rotation::Fixed(degrees) => degrees % 360,
-        };
-        Rotation::Fixed((current + if clockwise { 90 } else { 270 }) % 360)
+    /// Posición manual medida desde el borde superior del celular.
+    pub fn phone_position(self, facing: Facing) -> Option<u16> {
+        let Self::Fixed(degrees) = self else { return None };
+        let upright = Self::Auto.degrees(facing, None);
+        Some(lens_turn(facing, (degrees % 360 + 360 - upright) % 360))
+    }
+
+    pub fn for_position(facing: Facing, position: u16) -> Self {
+        Self::Fixed((Self::Auto.degrees(facing, None) + lens_turn(facing, position)) % 360)
     }
 
     /// Grados que hay que pedirle a scrcpy.
@@ -213,6 +232,14 @@ impl Rotation {
     }
 }
 
+// Al mirar el celular desde la lente frontal, los giros laterales se ven al revés.
+fn lens_turn(facing: Facing, degrees: u16) -> u16 {
+    match facing {
+        Facing::Front => (360 - degrees % 360) % 360,
+        Facing::Back => degrees % 360,
+    }
+}
+
 /// Quién trae el video del teléfono.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Motor {
@@ -229,7 +256,7 @@ pub struct Options {
     pub facing: Facing,
     pub quality: Quality,
     pub aspect: Aspect,
-    /// Recorta los bordes para ocupar el cuadro de salida de Windows.
+    /// Recorta los bordes para ocupar el cuadro de salida.
     pub fill_frame: bool,
     pub rotation: Rotation,
     /// Efecto espejo: voltea la imagen de izquierda a derecha.
@@ -265,10 +292,10 @@ impl Default for Options {
             quality: Quality::Hd,
             aspect: Aspect::Wide,
             fill_frame: false,
-            rotation: if cfg!(windows) { Rotation::Auto } else { Rotation::Fixed(0) },
+            rotation: Rotation::for_position(Facing::Front, 0),
             mirror: false,
             angle: 0,
-            mic: true,
+            mic: cfg!(target_os = "linux"),
             preview: true,
             saver: false,
             lens: None,
@@ -390,7 +417,7 @@ fn yes_no(value: bool) -> &'static str {
 
 fn serialize(o: &Options) -> String {
     format!(
-        "camara={}\ncalidad={}\nformato={}\nrellenar={}\ngiro={}\nespejo={}\nangulo={}\nmicrofono={}\nvista_previa={}\nahorro={}\nlente={}\nmotor={}\npausa={}\n",
+        "camara={}\ncalidad={}\nformato={}\nrellenar={}\ngiro={}\nespejo={}\nangulo={}\n{}={}\nvista_previa={}\nahorro={}\nlente={}\nmotor={}\npausa={}\n",
         match o.facing {
             Facing::Front => "frontal",
             Facing::Back => "trasera",
@@ -402,11 +429,12 @@ fn serialize(o: &Options) -> String {
         o.aspect.label(),
         yes_no(o.fill_frame),
         match o.rotation {
-            Rotation::Auto => "auto".to_string(),
+            Rotation::Auto => "sensor".to_string(),
             Rotation::Fixed(degrees) => degrees.to_string(),
         },
         yes_no(o.mirror),
         o.angle,
+        if cfg!(windows) { "microfono_windows" } else { "microfono" },
         yes_no(o.mic),
         yes_no(o.preview),
         yes_no(o.saver),
@@ -422,6 +450,7 @@ fn serialize(o: &Options) -> String {
 /// Lee `clave=valor` por línea. Lo que no entiende lo deja en su valor por defecto.
 fn parse(text: &str) -> Options {
     let mut o = Options::default();
+    let mut rotation = None;
     for line in text.lines() {
         let Some((key, value)) = line.split_once('=') else { continue };
         match (key.trim(), value.trim()) {
@@ -433,13 +462,17 @@ fn parse(text: &str) -> Options {
             ("formato", "9:16") => o.aspect = Aspect::Portrait,
             ("formato", "16:9") => o.aspect = Aspect::Wide,
             ("rellenar", v) => o.fill_frame = v == "si",
-            ("giro", "auto") => o.rotation = Rotation::Auto,
+            ("giro", "auto") if cfg!(windows) => rotation = None, // Antes significaba «De pie».
+            ("giro", "auto" | "sensor") => rotation = Some(Rotation::Auto),
             ("giro", v @ ("0" | "90" | "180" | "270")) => {
-                o.rotation = Rotation::Fixed(v.parse().unwrap_or(0))
+                rotation = v.parse().ok().map(Rotation::Fixed);
             }
             ("espejo", v) => o.mirror = v == "si",
             ("angulo", v) => o.angle = v.parse().map(clamp_angle).unwrap_or(0),
-            ("microfono", v) => o.mic = v == "si",
+            ("microfono", v) if cfg!(target_os = "linux") => o.mic = v == "si",
+            // Las versiones anteriores de Windows guardaban "microfono=si"
+            // aunque la app no capturaba audio.
+            ("microfono_windows", v) if cfg!(windows) => o.mic = v == "si",
             ("vista_previa", v) => o.preview = v == "si",
             ("ahorro", v) => o.saver = v == "si",
             ("lente", v) => o.lens = v.parse().ok(),
@@ -449,6 +482,7 @@ fn parse(text: &str) -> Options {
             _ => {}
         }
     }
+    o.rotation = rotation.unwrap_or_else(|| Rotation::for_position(o.facing, 0));
     o
 }
 
@@ -483,6 +517,32 @@ mod tests {
         assert_eq!(parse(&serialize(&Options::default())), Options::default());
         // La pantalla se apaga siempre, aunque un archivo viejo diga que no.
         assert!(parse("pantalla_apagada=no\n").screen_off);
+    }
+
+    #[test]
+    fn camera_changes_preserve_phone_position() {
+        for position in [0, 90, 180, 270] {
+            let mut options = Options {
+                lens: Some(2),
+                rotation: Rotation::for_position(Facing::Front, position),
+                ..Options::default()
+            };
+            options.change_facing(Facing::Back);
+            assert_eq!(options.rotation.phone_position(Facing::Back), Some(position));
+            assert_eq!(options.lens, None);
+        }
+        let old = parse("giro=auto\ncamara=trasera");
+        assert_eq!(old.rotation, if cfg!(windows) { Rotation::Fixed(90) } else { Rotation::Auto });
+        let automatic = Options { rotation: Rotation::Auto, ..Options::default() };
+        assert_eq!(parse(&serialize(&automatic)), automatic);
+    }
+
+    #[test]
+    fn old_windows_settings_keep_the_microphone_off_until_enabled() {
+        let legacy = parse("microfono=si");
+        assert_eq!(legacy.mic, cfg!(target_os = "linux"));
+        let enabled = Options { mic: true, ..Options::default() };
+        assert!(parse(&serialize(&enabled)).mic);
     }
 
     #[test]
@@ -584,9 +644,8 @@ mod tests {
 
     #[test]
     fn turning_and_mirror() {
-        assert_eq!(Rotation::Fixed(270).turned(true), Rotation::Fixed(0));
-        assert_eq!(Rotation::Fixed(0).turned(false), Rotation::Fixed(270));
-        assert_eq!(Rotation::Auto.turned(true), Rotation::Fixed(90));
+        assert_eq!(Rotation::for_position(Facing::Front, 270), Rotation::Fixed(0));
+        assert_eq!(Rotation::for_position(Facing::Back, 270), Rotation::Fixed(0));
         let plain = Options::default();
         let mirrored = Options { mirror: true, ..plain };
         assert_eq!(plain.capture_orientation(90), "90");
