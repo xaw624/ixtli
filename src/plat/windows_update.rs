@@ -1,5 +1,6 @@
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Read;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -150,12 +151,45 @@ pub(super) fn download(release: Release) -> Result<Installer, String> {
 
 fn verify_file(path: &Path, release: &Release) -> Result<(), String> {
     let message = "El instalador no coincide con el archivo publicado en GitHub.";
-    if !fs::metadata(path).is_ok_and(|metadata| metadata.is_file() && metadata.len() == release.size) {
+    let file = fs::File::open(path).map_err(|_| message)?;
+    if !file.metadata().is_ok_and(|metadata| metadata.is_file() && metadata.len() == release.size) {
         return Err(message.into());
     }
-    let hash = script_output(powershell("$ErrorActionPreference = 'Stop'; (Get-FileHash -LiteralPath $env:IXTLI_ASSET_PATH -Algorithm SHA256).Hash")?
-        .env("IXTLI_ASSET_PATH", path))?;
-    if hash.trim().eq_ignore_ascii_case(&release.digest) { Ok(()) } else { Err(message.into()) }
+    let mut bytes = Vec::new();
+    file.take(release.size + 1).read_to_end(&mut bytes).map_err(|_| message)?;
+    if bytes.len() as u64 != release.size {
+        return Err(message.into());
+    }
+    let hash = windows_sha256(&bytes).ok_or("Windows no pudo verificar el SHA-256 del instalador.")?;
+    let hex: String = hash.iter().map(|byte| format!("{byte:02x}")).collect();
+    if hex.eq_ignore_ascii_case(&release.digest) { Ok(()) } else { Err(message.into()) }
+}
+
+type Algorithm = *mut std::ffi::c_void;
+
+#[link(name = "bcrypt")]
+extern "system" {
+    fn BCryptOpenAlgorithmProvider(out: *mut Algorithm, id: *const u16, implementation: *const u16, flags: u32) -> i32;
+    fn BCryptHash(algorithm: Algorithm, secret: *const u8, secret_size: u32, input: *const u8,
+        input_size: u32, output: *mut u8, output_size: u32) -> i32;
+    fn BCryptCloseAlgorithmProvider(algorithm: Algorithm, flags: u32) -> i32;
+}
+
+fn windows_sha256(bytes: &[u8]) -> Option<[u8; 32]> {
+    let size = u32::try_from(bytes.len()).ok()?;
+    let sha: Vec<_> = "SHA256".encode_utf16().chain([0]).collect();
+    let mut algorithm = std::ptr::null_mut();
+    let mut hash = [0; 32];
+    // SAFETY: el identificador termina en cero y el búfer de salida tiene los 32 bytes de SHA-256.
+    // BCryptHash no modifica la entrada y el proveedor se cierra al terminar.
+    unsafe {
+        if BCryptOpenAlgorithmProvider(&mut algorithm, sha.as_ptr(), std::ptr::null(), 0) < 0 {
+            return None;
+        }
+        let status = BCryptHash(algorithm, std::ptr::null(), 0, bytes.as_ptr(), size, hash.as_mut_ptr(), 32);
+        BCryptCloseAlgorithmProvider(algorithm, 0);
+        (status >= 0).then_some(hash)
+    }
 }
 
 fn powershell(script: &str) -> Result<Command, String> {
