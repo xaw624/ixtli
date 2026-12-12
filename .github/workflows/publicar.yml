@@ -16,6 +16,7 @@ jobs:
     name: Compilar y empaquetar Windows x64
     runs-on: windows-latest
     env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: '-C target-feature=+crt-static'
       IXTLI_PAYPAL_URL: ${{ vars.IXTLI_PAYPAL_URL }}
       IXTLI_KOFI_URL: ${{ vars.IXTLI_KOFI_URL }}
     steps:

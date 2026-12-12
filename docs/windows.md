@@ -81,6 +81,7 @@ variables de entorno antes de ejecutar `cargo build`.
 Para compilar con Rust y las herramientas de C++ de Visual Studio:
 
 ```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
 cargo test --locked --target x86_64-pc-windows-msvc
 cargo build --locked --release --target x86_64-pc-windows-msvc
 .\compilar-camara-windows.ps1

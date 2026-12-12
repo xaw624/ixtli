@@ -77,3 +77,45 @@ index 43371b4..e50c323 100644
  
  
  struct FrameBuffer::Header
+diff --git a/src/baseclasses/BaseClasses.vcxproj b/src/baseclasses/BaseClasses.vcxproj
+--- a/src/baseclasses/BaseClasses.vcxproj
++++ b/src/baseclasses/BaseClasses.vcxproj
+@@ -124,6 +124,7 @@
+     <Midl>
+       <TargetEnvironment>X64</TargetEnvironment>
+     </Midl>
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <AdditionalIncludeDirectories>.;%(AdditionalIncludeDirectories)</AdditionalIncludeDirectories>
+       <PreprocessorDefinitions>WIN32;NDEBUG;_LIB;%(PreprocessorDefinitions)</PreprocessorDefinitions>
+diff --git a/src/softcamcore/softcamcore.vcxproj b/src/softcamcore/softcamcore.vcxproj
+--- a/src/softcamcore/softcamcore.vcxproj
++++ b/src/softcamcore/softcamcore.vcxproj
+@@ -119,6 +119,7 @@
+     </Link>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <WarningLevel>Level4</WarningLevel>
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+diff --git a/src/softcam/softcam.vcxproj b/src/softcam/softcam.vcxproj
+--- a/src/softcam/softcam.vcxproj
++++ b/src/softcam/softcam.vcxproj
+@@ -155,6 +155,7 @@
+     </PostBuildEvent>
+   </ItemDefinitionGroup>
+   <ItemDefinitionGroup Condition="'$(Configuration)|$(Platform)'=='Release|x64'">
+     <ClCompile>
++      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+       <WarningLevel>Level4</WarningLevel>
+       <FunctionLevelLinking>true</FunctionLevelLinking>
+@@ -169,7 +170,7 @@
+       <EnableCOMDATFolding>true</EnableCOMDATFolding>
+       <OptimizeReferences>true</OptimizeReferences>
+       <GenerateDebugInformation>true</GenerateDebugInformation>
+       <ModuleDefinitionFile>softcam.def</ModuleDefinitionFile>
+-      <AdditionalDependencies>winmm.lib;msvcrt.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
++      <AdditionalDependencies>winmm.lib;kernel32.lib;user32.lib;gdi32.lib;winspool.lib;comdlg32.lib;advapi32.lib;shell32.lib;ole32.lib;oleaut32.lib;uuid.lib;odbc32.lib;odbccp32.lib;%(AdditionalDependencies)</AdditionalDependencies>
+     </Link>
+     <PostBuildEvent>
