@@ -1,0 +1,2 @@
+# Los parches de terceros conservan los marcadores de contexto y sus finales LF.
+native/windows/*.patch text eol=lf whitespace=-blank-at-eol

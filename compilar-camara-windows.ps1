@@ -10,7 +10,7 @@ $target = (New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 $source = Join-Path $PSScriptRoot "target/softcam-$([guid]::NewGuid())"
 $revision = 'afb424c2415b04da627fa1a7b4706575c2ba3010'
 
-git clone --quiet --branch v1.8.1 --depth 1 --single-branch $SoftcamRepository $source
+git clone --quiet --config core.autocrlf=false --branch v1.8.1 --depth 1 --single-branch $SoftcamRepository $source
 if ($LASTEXITCODE -ne 0) { throw 'No se pudo obtener Softcam.' }
 $actualRevision = git -C $source rev-parse HEAD
 if ($LASTEXITCODE -ne 0 -or $actualRevision -ne $revision) {
