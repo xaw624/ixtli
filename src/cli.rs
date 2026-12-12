@@ -337,6 +337,10 @@ fn pair(args: &[String]) -> ExitCode {
                 eprintln!("{problem}");
                 return ExitCode::FAILURE;
             }
+            Progress::DiscoveryTimeout => {
+                eprintln!("{}", pairing::DISCOVERY_TIMEOUT);
+                return ExitCode::FAILURE;
+            }
         }
         thread::sleep(Duration::from_millis(800));
     }

@@ -5,44 +5,32 @@ use std::process::{Child, Command, Stdio};
 use std::time::Duration;
 
 use iced::widget::{
-    button, column, container, horizontal_space, image, row, scrollable, slider, text,
+    column, container, horizontal_space, image, row, slider, text,
     text_input, toggler, Space,
 };
 use iced::{
-    border, color, font, window, Alignment, Background, Color, ContentFit, Element, Font, Length,
+    border, window, Alignment, Background, Color, ContentFit, Element, Font, Length,
     Size, Subscription, Task, Theme,
 };
 
 use crate::audio;
 use crate::config::{self, Facing, Options, Quality, Rotation};
 use crate::engine::{Engine, Phase, Snapshot};
+use crate::interface::{
+    self, card, choice_button, dot, form_button, inset, option_row, segmented, small_button,
+    theme, AMBER, BOLD, GRAY, INSET, JADE, MUTED, ON_ACCENT, RED,
+};
 use crate::measure::Battery;
-use crate::pairing::{self, Progress};
+use crate::pairing::{self, render_qr, Progress};
 use crate::preview::Preview;
 use crate::relay;
 use crate::sys::{self, Link, Phone, Tool};
 
-// Paleta: fondo oscuro con acento verde jade.
-const BACKGROUND: Color = color!(0x12141a);
-const CARD: Color = color!(0x1c1f27);
-const INSET: Color = color!(0x12141a);
-const LINE: Color = color!(0x2a2e39);
-const TEXT: Color = color!(0xe8eaed);
-const MUTED: Color = color!(0x9aa1ad);
-const JADE: Color = color!(0x2ec4a6);
-const AMBER: Color = color!(0xf5a524);
-const RED: Color = color!(0xe5484d);
-const GRAY: Color = color!(0x5b6270);
-const ON_ACCENT: Color = color!(0x06231d);
 
 const ICON_RIGHT: &[u8] = include_bytes!("../assets/iconos/girar-derecha.svg");
 const ICON_LEFT: &[u8] = include_bytes!("../assets/iconos/girar-izquierda.svg");
 const ICON_MIRROR: &[u8] = include_bytes!("../assets/iconos/espejo.svg");
 
-const BOLD: Font = Font {
-    weight: font::Weight::Bold,
-    ..Font::DEFAULT
-};
 
 /// Abre la ventana principal. Con `autostart` enciende la cámara al abrir.
 pub fn run(autostart: bool) -> iced::Result {
@@ -105,18 +93,6 @@ pub fn run_viewer() -> iced::Result {
         })
 }
 
-fn theme() -> Theme {
-    Theme::custom(
-        "Ixtli".to_string(),
-        iced::theme::Palette {
-            background: BACKGROUND,
-            text: TEXT,
-            primary: JADE,
-            success: JADE,
-            danger: RED,
-        },
-    )
-}
 
 /// Aviso periódico para redibujar la vista previa (unas 10 veces por segundo).
 fn frames() -> Subscription<Message> {
@@ -517,27 +493,15 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let header = column![
-            text("Ixtli").size(30).font(BOLD),
-            text("Tu celular como cámara web y micrófono").size(14).color(MUTED),
-        ]
-        .spacing(2);
-
-        let content = column![header, self.status_card()]
-            .push_maybe(self.pairing_card())
-            .push_maybe(self.preview_card())
-            .push(self.requirements_card())
-            .push(self.options_card())
-            .push(self.power_button())
-            .push(text("Funciona con scrcpy y v4l2loopback.").size(11).color(GRAY))
-            .spacing(14)
-            .padding(20)
-            .max_width(560);
-
-        container(scrollable(content))
-            .center_x(Length::Fill)
-            .height(Length::Fill)
-            .into()
+        interface::layout(
+            column![interface::header("Tu celular como cámara web y micrófono"), self.status_card()]
+                .push_maybe(self.pairing_card())
+                .push_maybe(self.preview_card())
+                .push(self.requirements_card())
+                .push(self.options_card())
+                .push(self.power_button())
+                .push(text("Funciona con scrcpy y v4l2loopback.").size(11).color(GRAY)),
+        )
     }
 
     fn status_card(&self) -> Element<'_, Message> {
@@ -595,20 +559,7 @@ impl App {
             },
         };
 
-        let mut words = column![
-            text(title).size(20).font(BOLD),
-            text(detail).size(13).color(MUTED),
-        ]
-        .spacing(4)
-        .width(Length::Fill);
-        if let Some(warning) = self.battery_warning() {
-            words = words.push(text(warning).size(13).color(AMBER));
-        }
-        let body = row![dot(color, 14.0), words]
-        .spacing(14)
-        .align_y(Alignment::Center);
-
-        card(body)
+        interface::status_card(color, title, detail, self.battery_warning())
     }
 
     /// Aviso de batería baja, solo si el teléfono no se está cargando.
@@ -626,36 +577,17 @@ impl App {
         if !self.options.preview || self.state.phase == Phase::Off {
             return None;
         }
-        let note = |message: &'static str| -> Element<'_, Message> {
-            container(text(message).size(13).color(MUTED))
-                .center_x(Length::Fill)
-                .padding([24, 0])
-                .into()
-        };
-        let (picture, action) = if self.viewer.is_some() {
-            (
-                note("La vista previa está en otra ventana."),
-                small_button("Acoplar", Message::Attach),
-            )
+        let (handle, note, action) = if self.viewer.is_some() {
+            (None, "La vista previa está en otra ventana.", small_button("Acoplar", Message::Attach))
         } else {
-            let picture = match &self.picture.handle {
-                Some(handle) => image(handle.clone())
-                    .width(Length::Fill)
-                    .height(Length::Fixed(230.0))
-                    .content_fit(ContentFit::Contain)
-                    .into(),
-                None if !self.state.fixed_size => note("Para ver la vista previa, actualiza la cámara virtual."),
-                None => note("Esperando la imagen…"),
+            let note = if self.state.fixed_size {
+                "Esperando la imagen…"
+            } else {
+                "Para ver la vista previa, actualiza la cámara virtual."
             };
-            (picture, small_button("Desacoplar", Message::Detach))
+            (self.picture.handle.as_ref(), note, small_button("Desacoplar", Message::Detach))
         };
-        let footer = row![
-            text("Vista previa").size(13).color(MUTED),
-            horizontal_space(),
-            action,
-        ]
-        .align_y(Alignment::Center);
-        Some(card(column![picture, footer].spacing(12)))
+        Some(interface::preview_card(handle, note, Some(action)))
     }
 
     fn requirements_card(&self) -> Element<'_, Message> {
@@ -833,8 +765,9 @@ impl App {
             Progress::NeedAddress(Some(problem)) => (RED, problem.clone()),
             Progress::Done(phone) => (JADE, format!("Listo: {} conectado sin cable.", phone.model)),
             Progress::Failed(problem) => (RED, problem.clone()),
+            Progress::DiscoveryTimeout => (RED, pairing::DISCOVERY_TIMEOUT.into()),
         };
-        let failed = matches!(view.progress, Progress::Failed(_));
+        let failed = matches!(view.progress, Progress::Failed(_) | Progress::DiscoveryTimeout);
         let done = failed || matches!(view.progress, Progress::Done(_));
 
         let mut footer = row![dot(color, 10.0), text(status).size(13).width(Length::Fill)]
@@ -1053,36 +986,13 @@ impl App {
     }
 
     fn power_button(&self) -> Element<'_, Message> {
-        let (label, color, text_color, enabled) = match self.state.phase {
-            Phase::Off => ("Encender", JADE, ON_ACCENT, self.can_start()),
-            Phase::Starting => ("Cancelar", LINE, TEXT, true),
-            Phase::Live => ("Apagar", RED, Color::WHITE, true),
+        let phase = match self.state.phase {
+            Phase::Off => interface::Power::Off,
+            Phase::Starting => interface::Power::Starting,
+            Phase::Live => interface::Power::Live,
         };
-        button(
-            text(label)
-                .size(17)
-                .font(BOLD)
-                .width(Length::Fill)
-                .center(),
-        )
-        .width(Length::Fill)
-        .padding(15)
-        .on_press_maybe(enabled.then_some(Message::Power))
-        .style(move |_, status| {
-            let (background, text_color) = match status {
-                button::Status::Active => (color, text_color),
-                button::Status::Hovered => (mix(color, Color::WHITE, 0.12), text_color),
-                button::Status::Pressed => (mix(color, Color::BLACK, 0.15), text_color),
-                button::Status::Disabled => (LINE, GRAY),
-            };
-            button::Style {
-                background: Some(Background::Color(background)),
-                text_color,
-                border: border::rounded(12),
-                ..button::Style::default()
-            }
-        })
-        .into()
+        let enabled = self.state.phase != Phase::Off || self.can_start();
+        interface::power_button(phase, enabled.then_some(Message::Power))
     }
 }
 
@@ -1090,36 +1000,6 @@ impl App {
 // Piezas de la interfaz
 // ---------------------------------------------------------------------------
 
-fn mix(a: Color, b: Color, amount: f32) -> Color {
-    Color {
-        r: a.r + (b.r - a.r) * amount,
-        g: a.g + (b.g - a.g) * amount,
-        b: a.b + (b.b - a.b) * amount,
-        a: 1.0,
-    }
-}
-
-fn card<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .padding(18)
-        .width(Length::Fill)
-        .style(|_| container::Style {
-            background: Some(Background::Color(CARD)),
-            border: border::rounded(14).color(LINE).width(1),
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn dot<'a>(color: Color, size: f32) -> Element<'a, Message> {
-    container(Space::new(size, size))
-        .style(move |_| container::Style {
-            background: Some(Background::Color(color)),
-            border: border::rounded(size / 2.0),
-            ..container::Style::default()
-        })
-        .into()
-}
 
 /// Un renglón de la lista de requisitos, con un botón opcional.
 fn requirement<'a>(
@@ -1176,66 +1056,6 @@ fn field<'a>(
         .font(Font::MONOSPACE)
 }
 
-/// Botón de un formulario; sin mensaje queda apagado.
-fn form_button<'a>(label: &'a str, message: Option<Message>) -> Element<'a, Message> {
-    button(text(label).size(13))
-        .padding([8, 12])
-        .on_press_maybe(message)
-        .style(|_, status| {
-            let (background, text_color) = match status {
-                button::Status::Disabled => (LINE, GRAY),
-                button::Status::Hovered => (mix(JADE, Color::WHITE, 0.12), ON_ACCENT),
-                _ => (JADE, ON_ACCENT),
-            };
-            button::Style {
-                background: Some(Background::Color(background)),
-                text_color,
-                border: border::rounded(8),
-                ..button::Style::default()
-            }
-        })
-        .into()
-}
-
-/// Dibuja el código QR en negro sobre blanco, con su margen.
-fn render_qr(text: &str) -> Option<image::Handle> {
-    let (width, dark) = pairing::qr_modules(text)?;
-    const SCALE: usize = 8;
-    const QUIET: usize = 3;
-    let side = (width + QUIET * 2) * SCALE;
-    let mut rgba = vec![255u8; side * side * 4];
-    for y in 0..side {
-        for x in 0..side {
-            let (mx, my) = (x / SCALE, y / SCALE);
-            let inside = (QUIET..QUIET + width).contains(&mx) && (QUIET..QUIET + width).contains(&my);
-            if inside && dark[(my - QUIET) * width + (mx - QUIET)] {
-                let at = (y * side + x) * 4;
-                rgba[at..at + 3].fill(0);
-            }
-        }
-    }
-    Some(image::Handle::from_rgba(side as u32, side as u32, rgba))
-}
-
-fn small_button<'a>(label: &'a str, message: Message) -> Element<'a, Message> {
-    button(text(label).size(13))
-        .padding([7, 12])
-        .on_press(message)
-        .style(|_, status| {
-            let background = match status {
-                button::Status::Hovered => mix(LINE, Color::WHITE, 0.1),
-                button::Status::Pressed => mix(LINE, Color::BLACK, 0.2),
-                _ => LINE,
-            };
-            button::Style {
-                background: Some(Background::Color(background)),
-                text_color: TEXT,
-                border: border::rounded(8),
-                ..button::Style::default()
-            }
-        })
-        .into()
-}
 
 /// Iconos de los botones de giro, ya dibujados en el color que les toca.
 struct Icons {
@@ -1287,87 +1107,6 @@ fn icon<'a>(handle: &image::Handle) -> Element<'a, Message> {
         .into()
 }
 
-/// Botón de un grupo de opciones; `selected` lo pinta de jade.
-/// Sin `enabled`, no responde y se ve apagado.
-fn choice_button<'a>(content: Element<'a, Message>, selected: bool, message: Message, enabled: bool) -> Element<'a, Message> {
-    button(content)
-        .padding([6, 10])
-        .on_press_maybe(enabled.then_some(message))
-        .style(move |_, status| {
-            let (background, text_color) = match (selected, status) {
-                (true, button::Status::Disabled) => (LINE, MUTED),
-                (true, _) => (JADE, ON_ACCENT),
-                (false, button::Status::Hovered | button::Status::Pressed) => (LINE, TEXT),
-                (false, _) => (INSET, MUTED),
-            };
-            button::Style {
-                background: Some(Background::Color(background)),
-                text_color,
-                border: border::rounded(8),
-                ..button::Style::default()
-            }
-        })
-        .into()
-}
-
-/// Fondo hundido para agrupar botones.
-fn inset<'a>(content: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
-    container(content)
-        .padding(4)
-        .style(|_| container::Style {
-            background: Some(Background::Color(INSET)),
-            border: border::rounded(11),
-            ..container::Style::default()
-        })
-        .into()
-}
-
-fn option_row<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
-    row![text(label).size(15), horizontal_space(), control]
-        .spacing(12)
-        .align_y(Alignment::Center)
-        .into()
-}
-
-/// Selector de dos o más opciones, donde una está marcada.
-fn segmented<'a, T: Copy + PartialEq + 'a>(
-    choices: &[(T, &'a str)],
-    current: T,
-    on_pick: impl Fn(T) -> Message,
-    enabled: bool,
-) -> Element<'a, Message> {
-    let mut buttons = row![].spacing(4);
-    for &(value, label) in choices {
-        let selected = value == current;
-        buttons = buttons.push(
-            button(text(label).size(13))
-                .padding([6, 10])
-                .on_press_maybe(enabled.then(|| on_pick(value)))
-                .style(move |_, status| {
-                    let (background, text_color) = match (selected, status) {
-                        (true, button::Status::Disabled) => (LINE, MUTED),
-                        (true, _) => (JADE, ON_ACCENT),
-                        (false, button::Status::Hovered) => (LINE, TEXT),
-                        (false, _) => (INSET, MUTED),
-                    };
-                    button::Style {
-                        background: Some(Background::Color(background)),
-                        text_color,
-                        border: border::rounded(8),
-                        ..button::Style::default()
-                    }
-                }),
-        );
-    }
-    container(buttons)
-        .padding(4)
-        .style(|_| container::Style {
-            background: Some(Background::Color(INSET)),
-            border: border::rounded(11),
-            ..container::Style::default()
-        })
-        .into()
-}
 
 /// Nombre conocido de un programa a partir de su nombre de proceso.
 fn program_name(process: &str) -> &str {

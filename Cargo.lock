@@ -1339,12 +1339,14 @@ dependencies = [
 
 [[package]]
 name = "ixtli"
-version = "0.2.0"
+version = "0.2.5"
 dependencies = [
  "bytes",
  "ctrlc",
+ "getrandom 0.3.4",
  "iced",
  "libc",
+ "libloading 0.8.9",
  "mdns-sd",
  "qrcode",
  "resvg",

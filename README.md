@@ -4,6 +4,9 @@ Usa tu celular Android como **cámara web y micrófono** en Linux, con un clic.
 
 [English](README.en.md)
 
+[Ixtli para Windows 10 x64](docs/windows.md): instalador, vinculación por QR,
+vista previa en Ixtli y cámara virtual DirectShow a 720p o 1080p.
+
 *Ixtli* significa «rostro» u «ojo» en náhuatl.
 
 Ixtli no reinventa nada: automatiza [scrcpy](https://github.com/Genymobile/scrcpy),
@@ -205,7 +208,7 @@ Al apagar o cerrar Ixtli se cierra `scrcpy` y se quita el micrófono virtual.
 
 ## Limitaciones
 
-- Solo Linux.
+- La versión para Windows 10 es experimental y todavía no incluye micrófono virtual.
 - Por WiFi la imagen depende de la red: si se traba, usa 720p o el cable.
 - La cámara virtual se pierde al reiniciar la computadora; Ixtli la vuelve a activar
   cuando hace falta.

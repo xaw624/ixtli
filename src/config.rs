@@ -25,6 +25,34 @@ pub enum Quality {
     FullHd,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Aspect {
+    #[default]
+    Wide,
+    Classic,
+    Portrait,
+}
+
+impl Aspect {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Wide => "16:9",
+            Self::Classic => "4:3",
+            Self::Portrait => "9:16",
+        }
+    }
+
+    #[cfg(windows)]
+    pub fn frame(self, quality: Quality) -> (usize, usize) {
+        let (width, height) = quality.frame();
+        match self {
+            Self::Wide => (width, height),
+            Self::Classic => (height * 4 / 3, height),
+            Self::Portrait => (height, width),
+        }
+    }
+}
+
 impl Quality {
     /// Valor que espera `scrcpy --camera-size`.
     pub fn size(self) -> &'static str {
@@ -200,6 +228,9 @@ pub enum Motor {
 pub struct Options {
     pub facing: Facing,
     pub quality: Quality,
+    pub aspect: Aspect,
+    /// Recorta los bordes para ocupar el cuadro de salida de Windows.
+    pub fill_frame: bool,
     pub rotation: Rotation,
     /// Efecto espejo: voltea la imagen de izquierda a derecha.
     pub mirror: bool,
@@ -232,7 +263,9 @@ impl Default for Options {
         Options {
             facing: Facing::Front,
             quality: Quality::Hd,
-            rotation: Rotation::Fixed(0),
+            aspect: Aspect::Wide,
+            fill_frame: false,
+            rotation: if cfg!(windows) { Rotation::Auto } else { Rotation::Fixed(0) },
             mirror: false,
             angle: 0,
             mic: true,
@@ -247,10 +280,7 @@ impl Default for Options {
 }
 
 fn path(file: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    let base = crate::plat::config_dir()?;
     Some(base.join("ixtli").join(file))
 }
 
@@ -360,7 +390,7 @@ fn yes_no(value: bool) -> &'static str {
 
 fn serialize(o: &Options) -> String {
     format!(
-        "camara={}\ncalidad={}\ngiro={}\nespejo={}\nangulo={}\nmicrofono={}\nvista_previa={}\nahorro={}\nlente={}\nmotor={}\npausa={}\n",
+        "camara={}\ncalidad={}\nformato={}\nrellenar={}\ngiro={}\nespejo={}\nangulo={}\nmicrofono={}\nvista_previa={}\nahorro={}\nlente={}\nmotor={}\npausa={}\n",
         match o.facing {
             Facing::Front => "frontal",
             Facing::Back => "trasera",
@@ -369,6 +399,8 @@ fn serialize(o: &Options) -> String {
             Quality::Hd => "720",
             Quality::FullHd => "1080",
         },
+        o.aspect.label(),
+        yes_no(o.fill_frame),
         match o.rotation {
             Rotation::Auto => "auto".to_string(),
             Rotation::Fixed(degrees) => degrees.to_string(),
@@ -397,6 +429,10 @@ fn parse(text: &str) -> Options {
             ("camara", "trasera") => o.facing = Facing::Back,
             ("calidad", "720") => o.quality = Quality::Hd,
             ("calidad", "1080") => o.quality = Quality::FullHd,
+            ("formato", "4:3") => o.aspect = Aspect::Classic,
+            ("formato", "9:16") => o.aspect = Aspect::Portrait,
+            ("formato", "16:9") => o.aspect = Aspect::Wide,
+            ("rellenar", v) => o.fill_frame = v == "si",
             ("giro", "auto") => o.rotation = Rotation::Auto,
             ("giro", v @ ("0" | "90" | "180" | "270")) => {
                 o.rotation = Rotation::Fixed(v.parse().unwrap_or(0))
@@ -425,6 +461,8 @@ mod tests {
         let o = Options {
             facing: Facing::Back,
             quality: Quality::FullHd,
+            aspect: Aspect::Portrait,
+            fill_frame: true,
             rotation: Rotation::Fixed(270),
             mirror: true,
             angle: -15,
